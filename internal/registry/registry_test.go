@@ -1,0 +1,66 @@
+package registry
+
+import (
+	"net"
+	"testing"
+	"time"
+)
+
+func TestApplySeqAndConflict(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now()
+	a := Entry{Origin: "o1", Hostname: "dev-01", IPs: []net.IP{net.ParseIP("10.0.0.1")}, Seq: 2}
+	if !r.Apply(a, now) {
+		t.Fatal("first apply should win")
+	}
+	if r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 2}, now) {
+		t.Fatal("same seq should be ignored")
+	}
+	if r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 1}, now) {
+		t.Fatal("lower seq should be ignored")
+	}
+	b := Entry{Origin: "o2", Hostname: "dev-01", Seq: 3}
+	if !r.Apply(b, now) {
+		t.Fatal("different origin with higher seq should win")
+	}
+	got := r.Find("dev-01.local")
+	if len(got) != 1 || got[0].Origin != "o2" {
+		t.Fatalf("unexpected entry: %+v", got)
+	}
+}
+
+func TestExpireAndRemoveOrigin(t *testing.T) {
+	r := New(10 * time.Second)
+	now := time.Now()
+	r.Apply(Entry{Origin: "o1", Hostname: "a", Seq: 1}, now)
+	r.Apply(Entry{Origin: "o2", Hostname: "b", Seq: 1}, now)
+	r.RemoveOrigin("o1")
+	if len(r.List()) != 1 || r.List()[0].Hostname != "b" {
+		t.Fatalf("remove origin failed: %+v", r.List())
+	}
+	r.Expire(now.Add(11 * time.Second))
+	if len(r.List()) != 0 {
+		t.Fatalf("expire failed: %+v", r.List())
+	}
+}
+
+func TestSetLocalAndFind(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now()
+	e1 := r.SetLocal(Entry{Origin: "o1", Hostname: "dev-01", Domain: "dev-01.corp", DisplayName: "Build 01", OSHostname: "macbook"}, now)
+	if e1.Seq != 1 {
+		t.Fatalf("seq = %d", e1.Seq)
+	}
+	e2 := r.SetLocal(Entry{Origin: "o1", Hostname: "dev-01", Domain: "dev-01.corp"}, now.Add(time.Second))
+	if e2.Seq != 2 {
+		t.Fatalf("seq = %d", e2.Seq)
+	}
+	for _, q := range []string{"dev-01", "dev-01.local", "DEV-01.CORP", "build 01", "macbook"} {
+		if len(r.Find(q)) != 1 {
+			t.Errorf("query %q should match", q)
+		}
+	}
+	if len(r.Find("nope")) != 0 {
+		t.Errorf("unexpected match")
+	}
+}
