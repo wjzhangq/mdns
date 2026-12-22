@@ -1,34 +1,35 @@
 OS ?= $(shell go env GOOS)
 ARCH ?= $(shell go env GOARCH)
 OUT := bin/$(OS)-$(ARCH)
-GOFLAGS :=
+EXE := $(if $(filter windows,$(OS)),.exe,)
+export CGO_ENABLED := 0
 
 .PHONY: build build-all test vet cross-check clean
 
 build:
 	@mkdir -p $(OUT)
-	GOOS=$(OS) GOARCH=$(ARCH) go build $(GOFLAGS) -o $(OUT)/mdnsd ./cmd/mdnsd
-	GOOS=$(OS) GOARCH=$(ARCH) go build $(GOFLAGS) -o $(OUT)/mdns-cli ./cmd/mdns-cli
-	@echo "built $(OUT)/mdnsd $(OUT)/mdns-cli"
+	GOOS=$(OS) GOARCH=$(ARCH) go build -trimpath -o $(OUT)/mdnsd$(EXE) ./cmd/mdnsd
+	GOOS=$(OS) GOARCH=$(ARCH) go build -trimpath -o $(OUT)/mdns-cli$(EXE) ./cmd/mdns-cli
+	@echo "built $(OUT)/mdnsd$(EXE) $(OUT)/mdns-cli$(EXE)"
 
 build-all:
-	$(MAKE) build OS=darwin ARCH=arm64
-	$(MAKE) build OS=darwin ARCH=amd64
+	$(MAKE) build OS=windows ARCH=amd64
 	$(MAKE) build OS=linux ARCH=amd64
 	$(MAKE) build OS=linux ARCH=arm64
-	$(MAKE) build OS=windows ARCH=amd64
+	$(MAKE) build OS=darwin ARCH=arm64
 
 # Compile-only check for every supported OS.
 cross-check:
-	GOOS=darwin go build ./...
-	GOOS=linux go build ./...
-	GOOS=windows go build ./...
+	GOOS=darwin GOARCH=arm64 go build ./...
+	GOOS=linux GOARCH=amd64 go build ./...
+	GOOS=linux GOARCH=arm64 go build ./...
+	GOOS=windows GOARCH=amd64 go build ./...
 
 test:
-	go test ./...
+	CGO_ENABLED=0 go test ./...
 
 vet:
-	go vet ./...
+	CGO_ENABLED=0 go vet ./...
 
 clean:
 	rm -rf bin
