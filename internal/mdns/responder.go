@@ -10,6 +10,11 @@ import (
 	"github.com/wjzhangq/mdns/internal/netutil"
 )
 
+const (
+	recordTTL       = 120
+	refreshInterval = 60 * time.Second
+)
+
 // ResponderConfig describes the records one node publishes on one interface.
 type ResponderConfig struct {
 	Iface    *net.Interface
@@ -28,10 +33,11 @@ type Responder struct {
 	send     *net.UDPConn
 	hostname string
 
-	mu      sync.RWMutex
-	records []Record
-	closed  chan struct{}
-	done    chan struct{}
+	mu        sync.RWMutex
+	records   []Record
+	closed    chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // NewResponder creates a responder; call Start to begin serving.
@@ -42,7 +48,30 @@ func NewResponder(cfg ResponderConfig) *Responder {
 // Start probes for a free hostname (appending -2, -3 ... on conflict),
 // binds the multicast socket, and starts answering queries.
 func (r *Responder) Start() error {
-	gaddr := &net.UDPAddr{IP: net.ParseIP(r.cfg.Group), Port: r.cfg.Port}
+	if err := r.bind(); err != nil {
+		return err
+	}
+	r.hostname = r.probe(r.groupAddr())
+	return r.run()
+}
+
+// StartAs binds the multicast socket and serves with a hostname that was
+// already resolved on another interface, so all interfaces publish the same
+// name without probing again.
+func (r *Responder) StartAs(hostname string) error {
+	if err := r.bind(); err != nil {
+		return err
+	}
+	r.hostname = hostname
+	return r.run()
+}
+
+func (r *Responder) groupAddr() *net.UDPAddr {
+	return &net.UDPAddr{IP: net.ParseIP(r.cfg.Group), Port: r.cfg.Port}
+}
+
+func (r *Responder) bind() error {
+	gaddr := r.groupAddr()
 	conn, err := net.ListenMulticastUDP("udp4", r.cfg.Iface, gaddr)
 	if err != nil {
 		return fmt.Errorf("listen multicast on %s: %w", r.cfg.Iface.Name, err)
@@ -59,13 +88,16 @@ func (r *Responder) Start() error {
 	}
 	r.conn = conn
 	r.send = send
-	r.hostname = r.probe(gaddr)
+	return nil
+}
+
+func (r *Responder) run() error {
 	r.mu.Lock()
 	r.records = r.buildRecords(r.cfg.TXT)
 	r.mu.Unlock()
 	r.closed = make(chan struct{})
 	r.done = make(chan struct{})
-	go r.loop(gaddr)
+	go r.loop(r.groupAddr())
 	r.announce(true)
 	return nil
 }
@@ -99,15 +131,12 @@ func (r *Responder) Close() {
 	if r.conn == nil {
 		return
 	}
-	select {
-	case <-r.closed:
-		return
-	default:
-	}
-	close(r.closed)
-	r.sendGoodbye()
-	r.conn.Close()
-	r.send.Close()
+	r.closeOnce.Do(func() {
+		close(r.closed)
+		r.sendGoodbye()
+		r.conn.Close()
+		r.send.Close()
+	})
 	<-r.done
 }
 
@@ -167,21 +196,20 @@ func (r *Responder) instance() string {
 }
 
 func (r *Responder) buildRecords(txt []string) []Record {
-	const ttl = 120
 	fqdn := r.fqdn()
 	var recs []Record
 	for _, ip := range r.cfg.IPs {
 		if d := aData(ip); d != nil {
-			recs = append(recs, Record{Name: fqdn, Type: TypeA, Class: ClassIN | classFlush, TTL: ttl, Data: d})
+			recs = append(recs, Record{Name: fqdn, Type: TypeA, Class: ClassIN | classFlush, TTL: recordTTL, Data: d})
 		}
 		if d := aaaaData(ip); d != nil {
-			recs = append(recs, Record{Name: fqdn, Type: TypeAAAA, Class: ClassIN | classFlush, TTL: ttl, Data: d})
+			recs = append(recs, Record{Name: fqdn, Type: TypeAAAA, Class: ClassIN | classFlush, TTL: recordTTL, Data: d})
 		}
 	}
 	recs = append(recs,
-		Record{Name: ServiceType, Type: TypePTR, Class: ClassIN, TTL: ttl, Data: ptrData(r.instance())},
-		Record{Name: r.instance(), Type: TypeSRV, Class: ClassIN | classFlush, TTL: ttl, Data: srvData(uint16(r.cfg.SyncPort), fqdn)},
-		Record{Name: r.instance(), Type: TypeTXT, Class: ClassIN | classFlush, TTL: ttl, Data: txtData(txt)},
+		Record{Name: ServiceType, Type: TypePTR, Class: ClassIN, TTL: recordTTL, Data: ptrData(r.instance())},
+		Record{Name: r.instance(), Type: TypeSRV, Class: ClassIN | classFlush, TTL: recordTTL, Data: srvData(uint16(r.cfg.SyncPort), fqdn)},
+		Record{Name: r.instance(), Type: TypeTXT, Class: ClassIN | classFlush, TTL: recordTTL, Data: txtData(txt)},
 	)
 	return recs
 }
@@ -189,15 +217,25 @@ func (r *Responder) buildRecords(txt []string) []Record {
 func (r *Responder) loop(gaddr *net.UDPAddr) {
 	defer close(r.done)
 	buf := make([]byte, 9000)
+	nextRefresh := time.Now().Add(refreshInterval)
 	for {
 		select {
 		case <-r.closed:
 			return
 		default:
 		}
-		r.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		r.conn.SetReadDeadline(nextRefresh)
 		n, src, err := r.conn.ReadFromUDP(buf)
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				select {
+				case <-r.closed:
+					return
+				default:
+				}
+				r.announce(false)
+				nextRefresh = time.Now().Add(refreshInterval)
+			}
 			continue
 		}
 		m, err := Unmarshal(buf[:n])
@@ -223,9 +261,34 @@ func (r *Responder) loop(gaddr *net.UDPAddr) {
 	}
 }
 
+type recordKey struct {
+	name string
+	typ  uint16
+}
+
 func (r *Responder) match(qs []Question) []Record {
 	var out []Record
-	seen := map[string]bool{}
+	seen := map[recordKey]bool{}
+	var instances, targets []string
+	add := func(rec Record) {
+		key := recordKey{rec.Name, rec.Type}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, rec)
+	}
+	addTargetByName := func(name string) {
+		for _, rec := range r.records {
+			if rec.Name != name || rec.Type != TypeSRV {
+				continue
+			}
+			if _, target, ok := ParseSRV(rec); ok {
+				targets = append(targets, cleanName(target))
+			}
+			return
+		}
+	}
 	for _, rq := range qs {
 		name := cleanName(rq.Name)
 		typ := rq.Type
@@ -236,22 +299,46 @@ func (r *Responder) match(qs []Question) []Record {
 			if typ != TypeANY && rec.Type != typ {
 				continue
 			}
-			key := fmt.Sprintf("%s|%d", rec.Name, rec.Type)
-			if !seen[key] {
-				seen[key] = true
-				out = append(out, rec)
+			add(rec)
+			switch rec.Type {
+			case TypePTR:
+				if inst, _, err := decodeName(rec.Data, 0); err == nil {
+					instances = append(instances, cleanName(inst))
+				}
+			case TypeSRV, TypeTXT:
+				instances = append(instances, rec.Name)
+				if rec.Type == TypeSRV {
+					if _, target, ok := ParseSRV(rec); ok {
+						targets = append(targets, cleanName(target))
+					}
+				} else {
+					addTargetByName(rec.Name)
+				}
 			}
 		}
 	}
-	if len(out) > 0 {
-		// Attach SRV/TXT/A as additional records so a single PTR browse is enough.
+	if len(out) == 0 {
+		return nil
+	}
+	// Attach the matching SRV/TXT/A records as additional records so a single
+	// PTR browse or instance lookup is enough to discover the service.
+	for _, inst := range instances {
 		for _, rec := range r.records {
-			if rec.Type == TypeSRV || rec.Type == TypeTXT || rec.Type == TypeA || rec.Type == TypeAAAA {
-				key := fmt.Sprintf("%s|%d", rec.Name, rec.Type)
-				if !seen[key] {
-					seen[key] = true
-					out = append(out, rec)
+			if rec.Name != inst || (rec.Type != TypeSRV && rec.Type != TypeTXT) {
+				continue
+			}
+			add(rec)
+			if rec.Type == TypeSRV {
+				if _, target, ok := ParseSRV(rec); ok {
+					targets = append(targets, cleanName(target))
 				}
+			}
+		}
+	}
+	for _, target := range targets {
+		for _, rec := range r.records {
+			if rec.Name == target && (rec.Type == TypeA || rec.Type == TypeAAAA) {
+				add(rec)
 			}
 		}
 	}
@@ -266,7 +353,7 @@ func (r *Responder) announce(initial bool) {
 	if err != nil {
 		return
 	}
-	gaddr := &net.UDPAddr{IP: net.ParseIP(r.cfg.Group), Port: r.cfg.Port}
+	gaddr := r.groupAddr()
 	n := 1
 	if initial {
 		n = 2
@@ -291,8 +378,7 @@ func (r *Responder) sendGoodbye() {
 	if err != nil {
 		return
 	}
-	gaddr := &net.UDPAddr{IP: net.ParseIP(r.cfg.Group), Port: r.cfg.Port}
-	_, _ = r.send.WriteToUDP(pkt, gaddr)
+	_, _ = r.send.WriteToUDP(pkt, r.groupAddr())
 }
 
 // TXTStrings builds a TXT payload from key/value pairs.

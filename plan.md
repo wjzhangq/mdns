@@ -253,7 +253,7 @@ docs/design.md               协议与记录格式说明
 - [x] M1-1 `internal/config`：位置参数 `hostname [ports...]` 与 flags 解析校验
 - [x] M1-2 `internal/registry`：Entry 模型、合并、Seq、TTL 过期、订阅
 - [x] M1-3 `internal/mdns`：responder、A/PTR/SRV/TXT 发布、probe 冲突后缀
-- [x] M1-4 `internal/mdns`：querier（A + PTR 浏览，known-answer 抑制）
+- [x] M1-4 `internal/mdns`：querier（A + PTR 浏览）
 - [x] M1-5 `cmd/mdns-cli`：`list` / `query` 基础输出
 - [x] M2-1 `internal/sync`：报文编解码、分片、Announce/SnapshotRequest/Snapshot/Bye
 - [x] M2-2 消费模式：不发布只监听，内存缓存（不落盘）

@@ -24,8 +24,13 @@ platform-specific code lives.
 
 - Start performs RFC 6762-style probing (3 queries); a conflicting A record
   pointing at another IP causes the label to become `<name>-2`, `<name>-3`, ...
+  When several interfaces are configured, the first interface probes once and
+  every other interface publishes the same resolved hostname.
+- Records use TTL 120s and are re-announced every 60s so OS resolver caches do
+  not drop `<host>.local` while the daemon keeps running.
 - Queries are answered multicast; queries from a non-5353 source port are
-  answered unicast. PTR/SRV answers carry SRV/TXT/A as additional records.
+  answered unicast. Answers include only the related additional records
+  (PTR → SRV/TXT → A/AAAA).
 
 ## Sync channel (port 5354, group 224.0.0.251, JSON)
 
@@ -40,7 +45,10 @@ Message `type` values:
 - `bye{origin}`: graceful shutdown; receivers drop entries of that origin.
 
 Merge rule: key = hostname; higher `seq` wins; equal `seq` breaks ties by
-origin. Entries expire after `3 × sync-interval` without refresh (minimum 6s).
+origin. Entries expire after `3 × sync-interval` without refresh (minimum 6s);
+a node's periodic announce refreshes the TTL of its local entry. Announce
+entries must carry `origin` equal to the message origin, and snapshot replies
+are only sent when `reply_addr` matches the source IP of the request.
 
 ## Port status
 

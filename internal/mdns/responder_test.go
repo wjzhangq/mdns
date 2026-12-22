@@ -68,3 +68,30 @@ func TestResponderQuery(t *testing.T) {
 		t.Fatalf("browse missing record types, got %v", types)
 	}
 }
+
+func TestMatchReturnsOnlyRelevantRecords(t *testing.T) {
+	r := &Responder{
+		cfg: ResponderConfig{
+			IPs:      []net.IP{net.ParseIP("192.0.2.55")},
+			SyncPort: 5354,
+		},
+		hostname: "dev-01",
+	}
+	r.records = r.buildRecords([]string{"id=abc"})
+
+	aOnly := r.match([]Question{{Name: "dev-01.local", Type: TypeA, Class: ClassIN}})
+	if len(aOnly) != 1 || aOnly[0].Type != TypeA {
+		t.Fatalf("A query should only return A records, got %+v", aOnly)
+	}
+
+	browse := r.match([]Question{{Name: ServiceType, Type: TypePTR, Class: ClassIN}})
+	types := map[uint16]bool{}
+	for _, rec := range browse {
+		types[rec.Type] = true
+	}
+	for _, want := range []uint16{TypePTR, TypeSRV, TypeTXT, TypeA} {
+		if !types[want] {
+			t.Fatalf("PTR browse missing record type %d: %+v", want, browse)
+		}
+	}
+}

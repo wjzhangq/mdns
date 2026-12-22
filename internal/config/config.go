@@ -143,6 +143,9 @@ func ParseArgs(args []string) (Config, error) {
 }
 
 func (c *Config) Validate() error {
+	if gip := net.ParseIP(c.Group); gip == nil || !gip.IsMulticast() {
+		return fmt.Errorf("invalid multicast group %q", c.Group)
+	}
 	if c.Hostname == "" {
 		if c.Name != "" || c.Domain != "" || len(c.Ports) > 0 {
 			return fmt.Errorf("consumer mode (no hostname) accepts no name/domain/ports")
@@ -152,9 +155,6 @@ func (c *Config) Validate() error {
 	}
 	if len(c.Hostname) > 63 || !hostnameRe.MatchString(c.Hostname) {
 		return fmt.Errorf("invalid hostname %q", c.Hostname)
-	}
-	if net.ParseIP(c.Group) == nil || !net.ParseIP(c.Group).IsMulticast() {
-		return fmt.Errorf("invalid multicast group %q", c.Group)
 	}
 	seen := map[uint16]bool{}
 	for _, p := range c.Ports {

@@ -5,6 +5,8 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"github.com/wjzhangq/mdns/internal/netutil"
 )
 
 // Iface is a selected network interface with its publishable addresses.
@@ -28,9 +30,11 @@ var commonVirtualPatterns = []string{
 	"cni", "flannel", "cilium", "kube-", "bridge", "awdl", "llw",
 }
 
+var virtualPatterns = append(append([]string{}, commonVirtualPatterns...), osExtraPatterns...)
+
 func nameIsVirtual(name string) (bool, string) {
 	lower := strings.ToLower(name)
-	for _, p := range append(append([]string{}, commonVirtualPatterns...), osExtraPatterns...) {
+	for _, p := range virtualPatterns {
 		if strings.HasPrefix(lower, p) {
 			return true, "virtual interface pattern " + p
 		}
@@ -147,12 +151,15 @@ func usableAddrs(ni *net.Interface) ([]net.IP, string) {
 	return ips, ""
 }
 
-// MulticastSelfCheck sends a packet to the mDNS group on iface and verifies
-// it is received back on a joined multicast socket.
-func MulticastSelfCheck(iface *net.Interface) error {
-	const group = "224.0.0.251"
+// MulticastSelfCheck sends a packet to the given multicast group on iface and
+// verifies it is received back on a joined multicast socket.
+func MulticastSelfCheck(iface *net.Interface, group string) error {
 	const port = 45353
-	gaddr := &net.UDPAddr{IP: net.ParseIP(group), Port: port}
+	gip := net.ParseIP(group)
+	if gip == nil || !gip.IsMulticast() {
+		return fmt.Errorf("invalid multicast group %q", group)
+	}
+	gaddr := &net.UDPAddr{IP: gip, Port: port}
 	conn, err := net.ListenMulticastUDP("udp4", iface, gaddr)
 	if err != nil {
 		return fmt.Errorf("join multicast group on %s: %w", iface.Name, err)
@@ -163,6 +170,9 @@ func MulticastSelfCheck(iface *net.Interface) error {
 		return err
 	}
 	defer send.Close()
+	if err := netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(iface)); err != nil {
+		return fmt.Errorf("select multicast interface %s: %w", iface.Name, err)
+	}
 	if _, err := send.WriteToUDP([]byte("mdns-selfcheck"), gaddr); err != nil {
 		return fmt.Errorf("send multicast probe on %s: %w", iface.Name, err)
 	}

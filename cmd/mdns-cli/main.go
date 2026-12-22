@@ -92,6 +92,15 @@ func reorderArgs(args []string) []string {
 }
 
 func buildOptions(f cliFlags) (client.Options, error) {
+	if gip := net.ParseIP(f.group); gip == nil || !gip.IsMulticast() {
+		return client.Options{}, fmt.Errorf("invalid multicast group %q", f.group)
+	}
+	if f.mdnsPort <= 0 || f.mdnsPort > 65535 {
+		return client.Options{}, fmt.Errorf("invalid mdns port %d", f.mdnsPort)
+	}
+	if f.syncPort <= 0 || f.syncPort > 65535 {
+		return client.Options{}, fmt.Errorf("invalid sync port %d", f.syncPort)
+	}
 	var ifi *net.Interface
 	if f.iface != "" {
 		ni, err := net.InterfaceByName(f.iface)
@@ -198,15 +207,13 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 	if err != nil {
 		fmt.Printf("  error: %v\n", err)
 	}
-	_ = ifaces
 	for _, r := range reports {
 		fmt.Printf("  %-16s %-8s %s\n", r.Name, r.State, r.Reason)
 	}
 
 	fmt.Println("Multicast self-check:")
-	selected, _, _ := platform.Select(nil)
-	for _, ifc := range selected {
-		if err := platform.MulticastSelfCheck(&ifc.Net); err != nil {
+	for _, ifc := range ifaces {
+		if err := platform.MulticastSelfCheck(&ifc.Net, opt.Group); err != nil {
 			fmt.Printf("  %-16s FAIL: %v\n", ifc.Net.Name, err)
 		} else {
 			fmt.Printf("  %-16s ok\n", ifc.Net.Name)

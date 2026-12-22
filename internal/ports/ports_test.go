@@ -82,3 +82,30 @@ func externalIP() net.IP {
 	}
 	return nil
 }
+
+func TestProbeAllPreservesOrder(t *testing.T) {
+	ip := externalIP()
+	if ip == nil {
+		t.Skip("no external IPv4 address")
+	}
+	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	openPort := uint16(l.Addr().(*net.TCPAddr).Port)
+	lc, _ := net.Listen("tcp4", "0.0.0.0:0")
+	closedPort := uint16(lc.Addr().(*net.TCPAddr).Port)
+	lc.Close()
+
+	out := ProbeAll([]uint16{openPort, closedPort}, []net.IP{ip}, 300*time.Millisecond)
+	if len(out) != 2 {
+		t.Fatalf("got %d results", len(out))
+	}
+	if out[0].Port != openPort || out[0].State != "open" {
+		t.Fatalf("first result = %+v", out[0])
+	}
+	if out[1].Port != closedPort || out[1].State != "closed" {
+		t.Fatalf("second result = %+v", out[1])
+	}
+}

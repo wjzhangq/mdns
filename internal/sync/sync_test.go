@@ -120,3 +120,38 @@ func TestConsumerDoesNotRespondAndByeRemoves(t *testing.T) {
 		t.Fatalf("bye should remove svc entry, still have %+v", reg.List())
 	}
 }
+
+func TestValidReplyAddr(t *testing.T) {
+	src := net.ParseIP("192.0.2.10")
+	if !validReplyAddr("192.0.2.10:40000", src) {
+		t.Fatal("same host should be accepted")
+	}
+	for _, bad := range []string{"192.0.2.11:40000", "", "not-an-addr", "127.0.0.1:1"} {
+		if validReplyAddr(bad, src) {
+			t.Errorf("reply addr %q should be rejected", bad)
+		}
+	}
+	if validReplyAddr("192.0.2.10:40000", nil) {
+		t.Fatal("nil source should be rejected")
+	}
+}
+
+func TestLocalEntrySurvivesTTLRefresh(t *testing.T) {
+	ifi := testIface(t)
+	const port = 15456
+	reg := registry.New(300 * time.Millisecond)
+	tr, err := NewTransport(ifi, "224.0.0.251", port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := NewNode("origin-refresh", reg, tr, true, 100*time.Millisecond, 300*time.Millisecond)
+	defer node.Close()
+	node.SetLocal(registry.Entry{Hostname: "dev-refresh"}, time.Now())
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(reg.List()) == 0 {
+			t.Fatal("local entry expired despite periodic announce refresh")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

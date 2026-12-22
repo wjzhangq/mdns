@@ -49,4 +49,8 @@ func TestParseErrors(t *testing.T) {
 	if _, err := ParseArgs([]string{"--name", "x"}); err == nil {
 		t.Errorf("expected error for consumer mode with --name")
 	}
+	// invalid multicast group is rejected in consumer mode too
+	if _, err := ParseArgs([]string{"--group", "192.0.2.1"}); err == nil {
+		t.Errorf("expected error for non-multicast group in consumer mode")
+	}
 }

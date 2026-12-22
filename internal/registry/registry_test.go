@@ -64,3 +64,24 @@ func TestSetLocalAndFind(t *testing.T) {
 		t.Errorf("unexpected match")
 	}
 }
+
+func TestRefreshExtendsTTL(t *testing.T) {
+	r := New(10 * time.Second)
+	now := time.Now()
+	r.Apply(Entry{Origin: "o1", Hostname: "a", Seq: 1}, now)
+	if !r.Refresh("o1", now.Add(6*time.Second)) {
+		t.Fatal("refresh should report true")
+	}
+	if r.Refresh("missing", now) {
+		t.Fatal("refresh for unknown origin should report false")
+	}
+	// Entry now expires at now+16s; expiring at now+12s must keep it.
+	r.Expire(now.Add(12 * time.Second))
+	if len(r.List()) != 1 {
+		t.Fatalf("refreshed entry expired early: %+v", r.List())
+	}
+	r.Expire(now.Add(17 * time.Second))
+	if len(r.List()) != 0 {
+		t.Fatalf("entry should expire after refreshed TTL: %+v", r.List())
+	}
+}

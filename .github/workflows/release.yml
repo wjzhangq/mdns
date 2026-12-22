@@ -18,6 +18,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Format check
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: CGO_ENABLED=0 go vet ./...
+      - name: Cross-compile check
+        run: |
+          for target in darwin/arm64 linux/amd64 linux/arm64 windows/amd64; do
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build ./...
+          done
       - name: Test (pure Go, CGO disabled)
         run: CGO_ENABLED=0 go test ./...
 

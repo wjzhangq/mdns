@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"net"
 	"sync"
 	"time"
 
@@ -115,7 +116,9 @@ func (n *Node) refreshAndAnnounce() {
 		return
 	}
 	now := time.Now()
-	n.Reg.Apply(e, now)
+	if !n.Reg.Refresh(n.Origin, now) {
+		n.Reg.Apply(e, now)
+	}
 	_ = n.tr.SendMulticast(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
 }
 
@@ -157,13 +160,13 @@ func (n *Node) loop() {
 func (n *Node) readLoop() {
 	buf := make([]byte, 9000)
 	for {
-		n.tr.Conn().SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		nr, _, err := n.tr.Conn().ReadFromUDP(buf)
+		nr, src, err := n.tr.Conn().ReadFromUDP(buf)
 		if err != nil {
 			select {
 			case <-n.stop:
 				return
 			default:
+				time.Sleep(100 * time.Millisecond)
 				continue
 			}
 		}
@@ -171,14 +174,28 @@ func (n *Node) readLoop() {
 		if err != nil {
 			continue
 		}
-		n.handle(m)
+		var srcIP net.IP
+		if src != nil {
+			srcIP = src.IP
+		}
+		n.handle(m, srcIP)
 	}
 }
 
-func (n *Node) handle(m Message) {
+func (n *Node) handle(m Message, srcIP net.IP) {
 	now := time.Now()
 	switch m.Type {
-	case TypeAnnounce, TypeSnapshot:
+	case TypeAnnounce:
+		if m.Origin == n.Origin {
+			return
+		}
+		for _, e := range m.Entries {
+			if e.Origin != m.Origin || e.Origin == n.Origin {
+				continue
+			}
+			n.Reg.Apply(e, now)
+		}
+	case TypeSnapshot:
 		if m.Origin == n.Origin {
 			return
 		}
@@ -193,13 +210,14 @@ func (n *Node) handle(m Message) {
 			n.Reg.RemoveOrigin(m.Origin)
 		}
 	case TypeSnapshotRequest:
-		if !n.respond || m.ReplyAddr == "" {
+		if !n.respond || !validReplyAddr(m.ReplyAddr, srcIP) {
 			return
 		}
 		entries := n.Reg.List()
 		chunks := splitEntries(entries)
+		msgs := make([]Message, 0, len(chunks))
 		for i, c := range chunks {
-			_ = SendUnicast(m.ReplyAddr, Message{
+			msgs = append(msgs, Message{
 				Type:    TypeSnapshot,
 				Origin:  n.Origin,
 				Entries: c,
@@ -207,5 +225,6 @@ func (n *Node) handle(m Message) {
 				Chunks:  len(chunks),
 			})
 		}
+		_ = sendUnicastBatch(m.ReplyAddr, msgs)
 	}
 }

@@ -12,7 +12,12 @@ const unitPath = "/etc/systemd/system/mdnsd.service"
 
 // Install writes a systemd unit and enables it.
 func Install(exe string, args []string) (string, error) {
-	execStart := strings.Join(append([]string{exe}, args...), " ")
+	argv := append([]string{exe}, args...)
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = systemdArg(a)
+	}
+	execStart := strings.Join(quoted, " ")
 	unit := fmt.Sprintf(`[Unit]
 Description=mdnsd - LAN hostname registration daemon
 After=network-online.target

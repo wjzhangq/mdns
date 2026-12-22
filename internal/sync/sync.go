@@ -21,6 +21,11 @@ const (
 
 const maxPacket = 1200
 
+type chunkProgress struct {
+	chunks int
+	got    map[int]bool
+}
+
 // Message is the wire format of the peer sync channel.
 type Message struct {
 	Type      string           `json:"type"`
@@ -51,7 +56,11 @@ func NewTransport(iface *net.Interface, group string, port int) (*Transport, err
 		conn.Close()
 		return nil, fmt.Errorf("sync send socket: %w", err)
 	}
-	_ = netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(iface))
+	if err := netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(iface)); err != nil {
+		send.Close()
+		conn.Close()
+		return nil, fmt.Errorf("select multicast interface %s: %w", iface.Name, err)
+	}
 	return &Transport{conn: conn, send: send, group: gaddr}, nil
 }
 
@@ -75,10 +84,11 @@ func (t *Transport) Close() {
 
 // SendUnicast sends one message to addr using a temporary socket.
 func SendUnicast(addr string, m Message) error {
-	b, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
+	return sendUnicastBatch(addr, []Message{m})
+}
+
+// sendUnicastBatch sends all messages to addr over a single socket.
+func sendUnicastBatch(addr string, msgs []Message) error {
 	ua, err := net.ResolveUDPAddr("udp4", addr)
 	if err != nil {
 		return err
@@ -88,8 +98,39 @@ func SendUnicast(addr string, m Message) error {
 		return err
 	}
 	defer c.Close()
-	_, err = c.Write(b)
-	return err
+	for _, m := range msgs {
+		b, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if _, err := c.Write(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validReplyAddr ensures snapshot replies only go back to the host that sent
+// the request, preventing an arbitrary ReplyAddr from being used for UDP
+// reflection/amplification on the LAN.
+func validReplyAddr(replyAddr string, srcIP net.IP) bool {
+	if replyAddr == "" || srcIP == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(replyAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if s4 := srcIP.To4(); s4 != nil {
+			return v4.Equal(s4)
+		}
+	}
+	return ip.Equal(srcIP)
 }
 
 func decode(data []byte) (Message, error) {
@@ -145,6 +186,7 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 	}
 
 	merged := map[string]registry.Entry{}
+	progress := map[string]*chunkProgress{}
 	deadline := time.Now().Add(timeout)
 	buf := make([]byte, 9000)
 	for {
@@ -168,6 +210,21 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 				merged[e.Hostname] = e
 			}
 		}
+		// Any responder holds the aggregated registry, so once one has
+		// delivered all of its chunks only wait a short grace window for
+		// other responders instead of blocking for the full timeout.
+		if pr := progress[m.Origin]; m.Chunks > 0 {
+			if pr == nil || pr.chunks != m.Chunks {
+				pr = &chunkProgress{chunks: m.Chunks, got: map[int]bool{}}
+				progress[m.Origin] = pr
+			}
+			pr.got[m.Chunk] = true
+			if len(pr.got) >= pr.chunks {
+				if t := now.Add(200 * time.Millisecond); t.Before(deadline) {
+					deadline = t
+				}
+			}
+		}
 	}
 	out := make([]registry.Entry, 0, len(merged))
 	for _, e := range merged {
@@ -178,18 +235,10 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 }
 
 func localReplyAddr(iface *net.Interface, port int) string {
-	addrs, err := iface.Addrs()
-	if err == nil {
-		for _, a := range addrs {
-			ipn, ok := a.(*net.IPNet)
-			if !ok || ipn.IP.IsLoopback() || ipn.IP.To4() == nil {
-				continue
-			}
-			if ipn.IP.IsLinkLocalUnicast() {
-				continue
-			}
-			return net.JoinHostPort(ipn.IP.String(), fmt.Sprint(port))
-		}
+	// Use the same IPv4 the multicast send socket binds to, so receivers can
+	// verify that reply_addr belongs to the request source address.
+	if ip := netutil.InterfaceIPv4(iface); ip != nil {
+		return net.JoinHostPort(ip.String(), fmt.Sprint(port))
 	}
-	return net.JoinHostPort("127.0.0.1", fmt.Sprint(port))
+	return ""
 }

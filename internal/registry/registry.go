@@ -116,6 +116,23 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	return true
 }
 
+// Refresh extends the TTL of all entries owned by origin without changing
+// their contents. It reports whether any entry was refreshed.
+func (r *Registry) Refresh(origin string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	refreshed := false
+	for k, e := range r.entries {
+		if e.Origin != origin {
+			continue
+		}
+		e.ExpiresAt = now.Add(r.ttl)
+		r.entries[k] = e
+		refreshed = true
+	}
+	return refreshed
+}
+
 // RemoveOrigin deletes all entries owned by origin.
 func (r *Registry) RemoveOrigin(origin string) {
 	r.mu.Lock()

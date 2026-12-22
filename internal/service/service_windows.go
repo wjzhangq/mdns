@@ -5,7 +5,6 @@ package service
 import (
 	"fmt"
 	"os/exec"
-	"strings"
 )
 
 const taskName = "mdnsd"
@@ -13,9 +12,9 @@ const taskName = "mdnsd"
 // Install registers a boot-time scheduled task running mdnsd as SYSTEM.
 // (Requires an elevated shell; avoids an external SCM dependency.)
 func Install(exe string, args []string) (string, error) {
-	tr := `"` + exe + `"`
-	if len(args) > 0 {
-		tr += " " + strings.Join(args, " ")
+	tr := winCommandLine(append([]string{exe}, args...))
+	if len(tr) > 261 {
+		return "", fmt.Errorf("schtasks /TR exceeds 261 characters; shorten the arguments or install the task manually")
 	}
 	out, err := exec.Command("schtasks", "/Create", "/TN", taskName,
 		"/TR", tr, "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F").CombinedOutput()

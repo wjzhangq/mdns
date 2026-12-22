@@ -99,6 +99,10 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 				i.entry.Domain = v
 			case "ports":
 				i.entry.Ports = parsePortsCompact(v)
+			case "ver":
+				if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+					i.entry.Seq = n
+				}
 			}
 		}
 	}
@@ -112,7 +116,7 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 		byHost[i.host] = i
 	}
 	for _, r := range recs {
-		if r.Type != mdns.TypeA {
+		if r.Type != mdns.TypeA && r.Type != mdns.TypeAAAA {
 			continue
 		}
 		ip := mdns.ParseIP(r)
