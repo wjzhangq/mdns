@@ -1,0 +1,51 @@
+//go:build windows
+
+package netutil
+
+import (
+	"context"
+	"net"
+	"syscall"
+)
+
+// ListenReuseUDP binds 0.0.0.0:port with SO_REUSEADDR so multiple processes
+// on the same host can share the mDNS port.
+func ListenReuseUDP(port int) (*net.UDPConn, error) {
+	lc := net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var cerr error
+			if err := c.Control(func(fd uintptr) {
+				cerr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+			}); err != nil {
+				return err
+			}
+			return cerr
+		},
+	}
+	pc, err := lc.ListenPacket(context.Background(), "udp4", "0.0.0.0:"+itoa(port))
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
+}
+
+// SetMulticastInterface selects the outgoing interface.
+func SetMulticastInterface(conn *net.UDPConn, ip net.IP) error {
+	v4 := ip.To4()
+	if v4 == nil {
+		return nil
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var serr error
+	if err := raw.Control(func(fd uintptr) {
+		var addr [4]byte
+		copy(addr[:], v4)
+		serr = syscall.Setsockopt(syscall.Handle(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, &addr[0], 4)
+	}); err != nil {
+		return err
+	}
+	return serr
+}
