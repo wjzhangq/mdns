@@ -1,0 +1,211 @@
+package sync
+
+import (
+	"sync"
+	"time"
+
+	"github.com/wjzhangq/mdns/internal/registry"
+)
+
+// Node runs the peer sync state machine for one daemon instance.
+type Node struct {
+	Origin   string
+	Reg      *registry.Registry
+	tr       *Transport
+	respond  bool // service mode responds to snapshot requests; consumer mode never does
+	interval time.Duration
+	ttl      time.Duration
+
+	mu    sync.Mutex
+	local registry.Entry
+	seq   uint64
+
+	announceCh chan struct{}
+	stop       chan struct{}
+	done       chan struct{}
+	once       sync.Once
+}
+
+// NewNode starts the sync loop. If respond is false the node is a consumer:
+// it listens and maintains its cache but never answers queries.
+func NewNode(origin string, reg *registry.Registry, tr *Transport, respond bool, interval, ttl time.Duration) *Node {
+	n := &Node{
+		Origin:     origin,
+		Reg:        reg,
+		tr:         tr,
+		respond:    respond,
+		interval:   interval,
+		ttl:        ttl,
+		announceCh: make(chan struct{}, 1),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+	go n.loop()
+	if respond {
+		go n.announceLoop()
+	}
+	return n
+}
+
+// SetLocal updates the node's own entry and announces it immediately.
+func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
+	n.mu.Lock()
+	e.Origin = n.Origin
+	e.Seq = n.seq + 1
+	n.seq = e.Seq
+	e.UpdatedAt = now
+	n.local = e
+	n.mu.Unlock()
+	// Keep the local entry fresh in the registry too.
+	n.Reg.Apply(e, now)
+	if n.respond {
+		go n.announceBurst()
+	}
+	return e
+}
+
+// AnnounceNow triggers an immediate burst announcement of the local entry.
+func (n *Node) AnnounceNow() {
+	if !n.respond {
+		return
+	}
+	select {
+	case n.announceCh <- struct{}{}:
+	default:
+	}
+}
+
+// Close sends goodbye and stops the node.
+func (n *Node) Close() {
+	n.once.Do(func() {
+		if n.respond {
+			n.mu.Lock()
+			e := n.local
+			n.mu.Unlock()
+			if e.Hostname != "" {
+				_ = n.tr.SendMulticast(Message{Type: TypeBye, Origin: n.Origin})
+			}
+		}
+		close(n.stop)
+		n.tr.Close()
+		<-n.done
+	})
+}
+
+func (n *Node) announceLoop() {
+	t := time.NewTicker(n.interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-t.C:
+			n.refreshAndAnnounce()
+		case <-n.announceCh:
+			n.announceBurst()
+		}
+	}
+}
+
+func (n *Node) refreshAndAnnounce() {
+	n.mu.Lock()
+	e := n.local
+	n.mu.Unlock()
+	if e.Hostname == "" {
+		return
+	}
+	now := time.Now()
+	n.Reg.Apply(e, now)
+	_ = n.tr.SendMulticast(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
+}
+
+func (n *Node) announceBurst() {
+	n.mu.Lock()
+	e := n.local
+	n.mu.Unlock()
+	if e.Hostname == "" {
+		return
+	}
+	for i, d := range []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond} {
+		select {
+		case <-n.stop:
+			return
+		case <-time.After(d):
+		}
+		if i == 0 {
+			n.Reg.Apply(e, time.Now())
+		}
+		_ = n.tr.SendMulticast(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
+	}
+}
+
+func (n *Node) loop() {
+	defer close(n.done)
+	expire := time.NewTicker(n.ttl / 3)
+	defer expire.Stop()
+	go n.readLoop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-expire.C:
+			n.Reg.Expire(time.Now())
+		}
+	}
+}
+
+func (n *Node) readLoop() {
+	buf := make([]byte, 9000)
+	for {
+		n.tr.Conn().SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		nr, _, err := n.tr.Conn().ReadFromUDP(buf)
+		if err != nil {
+			select {
+			case <-n.stop:
+				return
+			default:
+				continue
+			}
+		}
+		m, err := decode(buf[:nr])
+		if err != nil {
+			continue
+		}
+		n.handle(m)
+	}
+}
+
+func (n *Node) handle(m Message) {
+	now := time.Now()
+	switch m.Type {
+	case TypeAnnounce, TypeSnapshot:
+		if m.Origin == n.Origin {
+			return
+		}
+		for _, e := range m.Entries {
+			if e.Origin == n.Origin {
+				continue
+			}
+			n.Reg.Apply(e, now)
+		}
+	case TypeBye:
+		if m.Origin != n.Origin {
+			n.Reg.RemoveOrigin(m.Origin)
+		}
+	case TypeSnapshotRequest:
+		if !n.respond || m.ReplyAddr == "" {
+			return
+		}
+		entries := n.Reg.List()
+		chunks := splitEntries(entries)
+		for i, c := range chunks {
+			_ = SendUnicast(m.ReplyAddr, Message{
+				Type:    TypeSnapshot,
+				Origin:  n.Origin,
+				Entries: c,
+				Chunk:   i,
+				Chunks:  len(chunks),
+			})
+		}
+	}
+}
