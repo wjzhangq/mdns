@@ -52,6 +52,7 @@ type Config struct {
 	MdnsPort     int
 	SyncPort     int
 	StateDir     string
+	LogFile      string
 }
 
 // Ports returns the configured ports in declaration order.
@@ -147,6 +148,8 @@ func ParseArgs(args []string) (Config, error) {
 			cfg.Group = val
 		case "state-dir":
 			cfg.StateDir = val
+		case "log-file":
+			cfg.LogFile = val
 		case "mdns-port":
 			n, err := strconv.Atoi(val)
 			if err != nil || n <= 0 || n > 65535 {

@@ -52,6 +52,20 @@ func winArg(s string) string {
 	return b.String()
 }
 
+// hasFlag reports whether args contain --name or --name=value.
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		k := strings.TrimLeft(a, "-")
+		if k == a {
+			continue
+		}
+		if k == name || strings.HasPrefix(k, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
 // winCommandLine builds a command line string from argv, quoting every arg.
 func winCommandLine(argv []string) string {
 	parts := make([]string, len(argv))

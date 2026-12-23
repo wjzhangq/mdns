@@ -3,7 +3,9 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -33,6 +35,9 @@ func main() {
 	cfg, err := config.ParseArgs(os.Args[1:])
 	if err != nil {
 		fatal(err)
+	}
+	if err := openLog(cfg.LogFile); err != nil {
+		fatal(fmt.Errorf("open log file: %w", err))
 	}
 	ifaces, reports, err := platform.SelectWithIPs(cfg.Ifaces, cfg.IPs)
 	if err != nil {
@@ -544,26 +549,29 @@ func newOrigin() string {
 	return hex.EncodeToString(buf)
 }
 
+const serviceUsage = `usage:
+  mdnsd service install -- <serve|consume> [flags...]
+  mdnsd service uninstall
+  mdnsd service status [--sync-port N]
+  mdnsd service restart
+  mdnsd service logs [-n LINES] [-f]`
+
 func runServiceCmd(args []string) {
 	if len(args) == 0 {
-		fatal(fmt.Errorf("usage: mdnsd service install -- <serve args...> | mdnsd service uninstall"))
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		fatal(err)
+		fatal(fmt.Errorf("%s", serviceUsage))
 	}
 	switch args[0] {
 	case "install":
+		exe, err := os.Executable()
+		if err != nil {
+			fatal(err)
+		}
 		rest := args[1:]
 		if len(rest) > 0 && rest[0] == "--" {
 			rest = rest[1:]
 		}
-		cfg, err := config.ParseArgs(rest)
-		if err != nil {
+		if _, err := config.ParseArgs(rest); err != nil {
 			fatal(err)
-		}
-		if cfg.Mode != config.ModeService {
-			fatal(fmt.Errorf("service install requires serve arguments"))
 		}
 		path, err := service.Install(exe, rest)
 		if err != nil {
@@ -575,16 +583,97 @@ func runServiceCmd(args []string) {
 			fatal(err)
 		}
 		logf("uninstalled service")
+	case "status":
+		fs := flag.NewFlagSet("service status", flag.ExitOnError)
+		syncPort := fs.Int("sync-port", config.DefaultSyncPort, "sync port the daemon was started with")
+		_ = fs.Parse(args[1:])
+		out, err := service.Status()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "service manager: %v\n", err)
+		} else {
+			fmt.Print(out)
+			if !strings.HasSuffix(out, "\n") {
+				fmt.Println()
+			}
+		}
+		if info, qerr := status.Query(*syncPort, time.Second); qerr != nil {
+			fmt.Println("Local daemon: not responding on 127.0.0.1:" + strconv.Itoa(*syncPort))
+		} else {
+			fmt.Println("Local daemon: " + describeStatus(info))
+		}
+	case "restart":
+		if err := service.Restart(); err != nil {
+			fatal(err)
+		}
+		logf("service restarted")
+	case "logs":
+		fs := flag.NewFlagSet("service logs", flag.ExitOnError)
+		lines := fs.Int("n", 200, "number of lines to show")
+		follow := fs.Bool("f", false, "follow the log")
+		_ = fs.Parse(args[1:])
+		stop := make(chan struct{})
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-sig
+			close(stop)
+		}()
+		if err := service.Logs(os.Stdout, *lines, *follow, stop); err != nil {
+			fatal(err)
+		}
 	default:
-		fatal(fmt.Errorf("unknown service command %q", args[0]))
+		fatal(fmt.Errorf("unknown service command %q\n%s", args[0], serviceUsage))
 	}
 }
 
+func describeStatus(info status.Info) string {
+	name := info.Mode
+	if info.Hostname != "" {
+		name += " " + info.Hostname + ".local"
+	}
+	s := fmt.Sprintf("%s (pid %d, since %s, %d host(s) known", name, info.PID, info.StartedAt.Local().Format("2006-01-02 15:04:05"), info.Hosts)
+	if len(info.Conflicts) > 0 {
+		s += ", conflicts: " + strings.Join(info.Conflicts, ",")
+	}
+	if len(info.Peers) > 0 {
+		s += ", peers: " + strings.Join(info.Peers, ",")
+	}
+	if len(info.Proxied) > 0 {
+		s += fmt.Sprintf(", proxying %d host(s)", len(info.Proxied))
+	}
+	return s + ")"
+}
+
+// maxLogSize triggers a single-step rotation (<file>.1) when the log is
+// opened, so an unattended service cannot fill the disk.
+const maxLogSize = 10 << 20
+
+var logOut io.Writer = os.Stderr
+
+// openLog mirrors log output to path in addition to stderr.
+func openLog(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if fi, err := os.Stat(path); err == nil && fi.Size() > maxLogSize {
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	logOut = io.MultiWriter(os.Stderr, f)
+	return nil
+}
+
 func logf(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "mdnsd: "+format+"\n", a...)
+	fmt.Fprintf(logOut, "%s mdnsd: "+format+"\n", append([]any{time.Now().Format("2006-01-02 15:04:05")}, a...)...)
 }
 
 func fatal(err error) {
-	fmt.Fprintf(os.Stderr, "mdnsd: error: %v\n", err)
+	logf("error: %v", err)
 	os.Exit(1)
 }

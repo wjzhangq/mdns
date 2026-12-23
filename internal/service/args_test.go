@@ -21,6 +21,19 @@ func TestSystemdArg(t *testing.T) {
 	}
 }
 
+func TestHasFlag(t *testing.T) {
+	args := []string{"serve", "--log-file", "x", "--name=log-file"}
+	if !hasFlag(args, "log-file") {
+		t.Fatal("--log-file should be found")
+	}
+	if !hasFlag([]string{"--log-file=x"}, "log-file") {
+		t.Fatal("--log-file=x should be found")
+	}
+	if hasFlag([]string{"serve", "log-file", "--name", "x"}, "log-file") {
+		t.Fatal("positional value must not count as a flag")
+	}
+}
+
 func TestWinCommandLine(t *testing.T) {
 	got := winCommandLine([]string{`C:\Program Files\mdnsd.exe`, "dev-01", "--name", "Build 01"})
 	want := `"C:\Program Files\mdnsd.exe" "dev-01" "--name" "Build 01"`
