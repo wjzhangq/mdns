@@ -44,11 +44,13 @@ func Install(exe string, args []string) (string, error) {
 	logFile, ok := flagValue(args, "log-file")
 	if !ok || logFile == "" {
 		logFile = LogFile()
-		args = append(append([]string(nil), args...), "--log-file", logFile)
 	}
+	// The task does not start in this shell's directory, so it must get the
+	// same absolute path that `service logs` will read.
 	if abs, err := filepath.Abs(logFile); err == nil {
 		logFile = abs
 	}
+	args = setFlag(args, "log-file", logFile)
 	tr := winCommandLine(append([]string{exe}, args...))
 	if len(tr) > 261 {
 		return "", fmt.Errorf("schtasks /TR exceeds 261 characters; shorten the arguments or install the task manually")

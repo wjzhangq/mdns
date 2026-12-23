@@ -69,6 +69,26 @@ func flagValue(args []string, name string) (string, bool) {
 	return val, found
 }
 
+// setFlag returns a copy of args with every --name value / --name=value
+// removed and "--name value" appended.
+func setFlag(args []string, name, value string) []string {
+	out := make([]string, 0, len(args)+2)
+	for i := 0; i < len(args); i++ {
+		k := strings.TrimLeft(args[i], "-")
+		if k != args[i] {
+			if k == name {
+				i++
+				continue
+			}
+			if strings.HasPrefix(k, name+"=") {
+				continue
+			}
+		}
+		out = append(out, args[i])
+	}
+	return append(out, "--"+name, value)
+}
+
 // winCommandLine builds a command line string from argv, quoting every arg.
 func winCommandLine(argv []string) string {
 	parts := make([]string, len(argv))

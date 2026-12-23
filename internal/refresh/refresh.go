@@ -129,7 +129,7 @@ func (r *Refresher) Tick(now time.Time) []string {
 		r.cfg.Logf("refresh: mDNS query failed: %v", err)
 		return nil
 	}
-	r.lookupAll(fqdns, changedSet(changed))
+	skipped := r.lookupAll(fqdns, changedSet(changed))
 
 	byHost := map[string]registry.Entry{}
 	for _, e := range entries {
@@ -137,7 +137,10 @@ func (r *Refresher) Tick(now time.Time) []string {
 	}
 	r.mu.Lock()
 	for _, h := range hosts {
-		r.known[h] = hostState{ips: ipsKey(byHost[h].IPs), last: now}
+		// Hosts whose lookup found the pool full stay due and retry next tick.
+		if !skipped[h+".local"] {
+			r.known[h] = hostState{ips: ipsKey(byHost[h].IPs), last: now}
+		}
 	}
 	r.mu.Unlock()
 	return hosts
@@ -145,8 +148,11 @@ func (r *Refresher) Tick(now time.Time) []string {
 
 // lookupAll starts background OS resolver lookups so resolvers that only
 // cache what they asked for themselves (e.g. systemd-resolved) also hold the
-// records. It never blocks; results for new or changed hosts are logged.
-func (r *Refresher) lookupAll(fqdns []string, logged map[string]bool) {
+// records. It never blocks; it returns the names skipped because the pool was
+// full. A name whose lookup is still running counts as looked up. Results for
+// new or changed hosts are logged.
+func (r *Refresher) lookupAll(fqdns []string, logged map[string]bool) map[string]bool {
+	skipped := map[string]bool{}
 	for _, fqdn := range fqdns {
 		r.mu.Lock()
 		busy := r.inflight[fqdn]
@@ -157,6 +163,7 @@ func (r *Refresher) lookupAll(fqdns []string, logged map[string]bool) {
 		select {
 		case r.lookups <- struct{}{}:
 		default:
+			skipped[fqdn] = true
 			continue
 		}
 		r.mu.Lock()
@@ -184,6 +191,7 @@ func (r *Refresher) lookupAll(fqdns []string, logged map[string]bool) {
 			r.cfg.Logf("refresh: %s -> %v", fqdn, ips)
 		}(fqdn, logged[strings.TrimSuffix(fqdn, ".local")])
 	}
+	return skipped
 }
 
 // Wait blocks until background lookups have finished.

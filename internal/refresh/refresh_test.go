@@ -96,6 +96,37 @@ func TestSlowLookupsDoNotDelayTicks(t *testing.T) {
 	}
 }
 
+func TestLookupsSkippedByFullPoolRetryNextTick(t *testing.T) {
+	reg := registry.New(time.Hour)
+	now := time.Now()
+	for i := 0; i < maxLookups+2; i++ {
+		h := string(rune('a' + i))
+		reg.Apply(registry.Entry{Origin: h, Hostname: h, Seq: 1}, now)
+	}
+	release := make(chan struct{})
+	rec := &recorder{}
+	r := New(Config{Registry: reg, Send: rec.send, Lookup: func(ctx context.Context, fqdn string) ([]net.IP, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return rec.lookup(ctx, fqdn)
+	}})
+	r.Tick(now)
+	if got := r.Tick(now.Add(time.Second)); len(got) != 2 {
+		t.Fatalf("hosts skipped by the full pool should stay due, got %v", got)
+	}
+	close(release)
+	r.Wait()
+	if got := r.Tick(now.Add(2 * time.Second)); len(got) != 2 {
+		t.Fatalf("skipped hosts should retry once the pool frees, got %v", got)
+	}
+	r.Wait()
+	if got := r.Tick(now.Add(3 * time.Second)); got != nil {
+		t.Fatalf("nothing should be due after retries, got %v", got)
+	}
+}
+
 func TestTickLimitsBatchAndForgetsRemovedHosts(t *testing.T) {
 	reg := registry.New(time.Hour)
 	now := time.Now()

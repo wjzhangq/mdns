@@ -1,6 +1,9 @@
 package service
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSystemdArg(t *testing.T) {
 	cases := map[string]string{
@@ -18,6 +21,14 @@ func TestSystemdArg(t *testing.T) {
 		if got := systemdArg(in); got != want {
 			t.Errorf("systemdArg(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestSetFlagReplacesEveryForm(t *testing.T) {
+	got := setFlag([]string{"serve", "--log-file", "rel.log", "--host", "h", "-log-file=x"}, "log-file", `C:\abs\m.log`)
+	want := []string{"serve", "--host", "h", "--log-file", `C:\abs\m.log`}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("setFlag = %q", got)
 	}
 }
 
