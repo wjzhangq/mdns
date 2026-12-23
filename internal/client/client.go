@@ -289,3 +289,60 @@ func VerifyPort(ips []net.IP, port uint16, timeout time.Duration) bool {
 	}
 	return false
 }
+
+// RefreshResult reports the outcome of refreshing a hostname through the
+// standard mDNS channel and then asking the OS resolver for it.
+type RefreshResult struct {
+	DirectIPs []net.IP
+	DirectErr error
+	SystemIPs []net.IP
+	SystemErr error
+}
+
+// RefreshSystemResolve sends a standard mDNS query for fqdn so responders
+// multicast their current A/AAAA records (with cache-flush), allowing the
+// system mDNS responder to observe and update its cache. It then triggers a
+// system lookup so the OS resolver has a chance to populate its cache too.
+// It never flushes global caches or publishes records on behalf of a host.
+func RefreshSystemResolve(opt Options, fqdn string) RefreshResult {
+	var res RefreshResult
+	if opt.Timeout <= 0 {
+		opt.Timeout = 1500 * time.Millisecond
+	}
+	qTimeout := opt.Timeout
+	if qTimeout > 800*time.Millisecond {
+		qTimeout = 800 * time.Millisecond
+	}
+	res.DirectIPs, res.DirectErr = queryDirectIPs(opt, fqdn, qTimeout)
+	res.SystemIPs, res.SystemErr = SystemResolve(fqdn)
+	return res
+}
+
+// queryDirectIPs performs a standard mDNS query for A and AAAA records of
+// fqdn. The query socket is bound to the mDNS port, so responders answer
+// multicast rather than unicast, making the answer visible to the system
+// responder on the same link.
+func queryDirectIPs(opt Options, fqdn string, timeout time.Duration) ([]net.IP, error) {
+	recs, err := mdns.Query(opt.Iface, opt.Group, opt.MdnsPort, fqdn, mdns.TypeANY, timeout)
+	if err != nil {
+		return nil, err
+	}
+	var ips []net.IP
+	seen := map[string]bool{}
+	for _, r := range recs {
+		if r.Type != mdns.TypeA && r.Type != mdns.TypeAAAA {
+			continue
+		}
+		ip := mdns.ParseIP(r)
+		if ip == nil {
+			continue
+		}
+		key := ip.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		ips = append(ips, ip)
+	}
+	return ips, nil
+}

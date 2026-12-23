@@ -5,7 +5,7 @@
 - **服务节点**：`mdnsd serve` 把主机名发布到 mDNS，并在独立的组播通道上同步注册表；端口可标注服务类型（如 `openai-compatible`、`video`），供服务发现。
 - **节点互相同步**：各节点同步注册表，一次查询即可枚举全网已注册主机、原始主机名、别名、端口、服务类型和 TCP 端口状态。
 - **消费节点**：`mdnsd consume` 只在本机内存中缓存注册表，不对外发布、不响应查询。
-- **客户端**：`mdns-cli` 提供 `list` / `query` / `doctor`，`list` 直接列出域名、端口、服务类型与端口是否打开，并支持按服务类型筛选。
+- **客户端**：`mdns-cli` 提供 `list` / `query` / `monitor` / `doctor`，是一次性无状态的前台客户端（不常驻、不依赖本机 daemon，也不会安装成系统服务）；`list` 直接列出域名、端口、服务类型与端口是否打开，`monitor` 持续监控注册表/DNS 记录变化。
 
 完整设计见 [plan.md](plan.md)，协议与跨平台代码布局见 [docs/design.md](docs/design.md)。
 
@@ -62,10 +62,16 @@ mdns-cli list --domain dev-01.corp   # 按域名筛选
 mdns-cli list --json                 # 结构化输出
 mdns-cli query dev-01                # 也支持 dev-01.corp / 显示名称 / 原始主机名
 mdns-cli query dev-01 --verify-ports # 从本机实际拨号复核
+mdns-cli query dev-01 --no-refresh   # 跳过标准 mDNS 刷新，仅查询
+mdns-cli monitor                     # 持续监控变化，表格随变更刷新
 mdns-cli doctor
 ```
 
-`mdns-cli list` 每个「主机 × 服务类型」占一行：
+`mdns-cli query` 在输出前会通过标准 mDNS（默认 5353，组播应答）刷新匹配主机的记录，并触发一次系统解析，让本机系统 mDNS 缓存尽快跟上；这只是 best-effort 刷新，不修改 hosts、不刷全局系统 DNS 缓存、不伪造记录，也不影响 `mdns-cli` 的无状态特性。`--no-refresh` 可跳过该步骤用于对比。
+
+`mdns-cli monitor` 是前台只读监控：启动时拉一次快照，之后监听同步通道的 `announce` / `bye` 实时捕获新增、IP/服务/端口状态变化和移除，并默认每 30s 重新对账一次防止丢包漏变更；表格带 `UPDATED` 列（条目的更新时间），仅在有内容变化时重绘（`--interval` 可调对账周期，默认监控全部节点，也支持 `--type` / `--open` / `--domain` 过滤）。不做 JSON 流输出。
+
+`mdns-cli list` / `monitor` 每个「主机 × 服务类型」占一行（`monitor` 额外带 `UPDATED` 列）：
 
 | 列 | 说明 |
 |---|---|

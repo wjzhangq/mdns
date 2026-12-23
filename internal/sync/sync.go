@@ -133,6 +133,9 @@ func validReplyAddr(replyAddr string, srcIP net.IP) bool {
 	return ip.Equal(srcIP)
 }
 
+// Decode parses a sync channel message from wire bytes.
+func Decode(data []byte) (Message, error) { return decode(data) }
+
 func decode(data []byte) (Message, error) {
 	var m Message
 	if err := json.Unmarshal(data, &m); err != nil {

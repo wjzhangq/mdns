@@ -17,7 +17,20 @@ platform-specific code lives.
   filtering is skipped for explicit names); `--ip` restricts published
   addresses and must be assigned to the selected interface(s). With only
   `--ip`, the owning interface(s) are chosen.
-- `mdns-cli list|query|doctor` — stateless client. Works without a local daemon.
+- `mdns-cli list|query|monitor|doctor` — stateless foreground client. Works
+  without a local daemon and is never installed as a system service (only
+  `mdnsd` is).
+  - `query` first sends a standard mDNS query for each matched `<host>.local`
+    (source port 5353, so answers are multicast and the system responder can
+    refresh its cache), then performs a system lookup before printing;
+    `--no-refresh` skips this. It never flushes global caches, edits hosts, or
+    publishes records for a host.
+  - `monitor` starts a passive sync-channel listener, takes an initial snapshot
+    (sync-first, mDNS fallback), applies `announce`/`bye` events using the same
+    merge rules, refreshes TTL on every announce (even equal `seq`), and
+    reconciles with a periodic snapshot (default 30s) as a fallback. Entries
+    expire after 90s without refresh. It redraws a human-readable table with an
+    `UPDATED` column only when content changes; no JSON stream.
 
 ## mDNS records (port 5353, group 224.0.0.251)
 

@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"os/signal"
 	"strings"
+	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -25,6 +30,8 @@ type cliFlags struct {
 	jsonOut    bool
 	verify     bool
 	systemOnly bool
+	noRefresh  bool
+	interval   time.Duration
 	types      multiFlag
 	open       bool
 	domain     string
@@ -55,6 +62,8 @@ func main() {
 	fs.BoolVar(&f.jsonOut, "json", false, "JSON output")
 	fs.BoolVar(&f.verify, "verify-ports", false, "dial each advertised port from this client")
 	fs.BoolVar(&f.systemOnly, "system", false, "resolve using the OS resolver")
+	fs.BoolVar(&f.noRefresh, "no-refresh", false, "skip standard mDNS cache refresh before query output")
+	fs.DurationVar(&f.interval, "interval", 30*time.Second, "monitor snapshot reconcile interval")
 	fs.Var(&f.types, "type", "filter by service type (repeatable or comma separated)")
 	fs.BoolVar(&f.open, "open", false, "only show open services")
 	fs.StringVar(&f.domain, "domain", "", "filter by domain")
@@ -73,6 +82,8 @@ func main() {
 			fail(fmt.Errorf("usage: mdns-cli query <hostname|domain|name|os-hostname>"))
 		}
 		cmdQuery(opt, f, fs.Arg(0))
+	case "monitor":
+		cmdMonitor(opt, f)
 	case "doctor":
 		cmdDoctor(opt, f)
 	default:
@@ -84,7 +95,7 @@ func main() {
 // reorderArgs moves positional arguments after flags so that flags may be
 // given on either side of the query target.
 func reorderArgs(args []string) []string {
-	boolFlags := map[string]bool{"json": true, "verify-ports": true, "system": true, "open": true}
+	boolFlags := map[string]bool{"json": true, "verify-ports": true, "system": true, "open": true, "no-refresh": true}
 	var flagsPart, pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -162,12 +173,27 @@ func cmdList(opt client.Options, f cliFlags) {
 		}
 		return
 	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP")
+	printTable(os.Stdout, entries, false)
+}
+
+// printTable renders the shared list/monitor table. Monitor adds an UPDATED
+// column with the entry's own update timestamp.
+func printTable(w io.Writer, entries []registry.Entry, withUpdated bool) {
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	if withUpdated {
+		fmt.Fprintln(tw, "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP\tUPDATED")
+	} else {
+		fmt.Fprintln(tw, "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP")
+	}
 	for _, e := range entries {
 		if len(e.Services) == 0 {
-			fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t-\t%s\n",
-				e.Hostname, dash(e.Domain), joinIPs(e.IPs))
+			if withUpdated {
+				fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t-\t%s\t%s\n",
+					e.Hostname, dash(e.Domain), joinIPs(e.IPs), formatTime(e.UpdatedAt))
+			} else {
+				fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t-\t%s\n",
+					e.Hostname, dash(e.Domain), joinIPs(e.IPs))
+			}
 			continue
 		}
 		for _, svc := range e.Services {
@@ -176,12 +202,96 @@ func cmdList(opt client.Options, f cliFlags) {
 				types = []string{""}
 			}
 			for _, t := range types {
-				fmt.Fprintf(tw, "%s.local\t%s\t%d\t%s\t%s\t%s\n",
-					e.Hostname, dash(e.Domain), svc.Port, dash(t), svc.State, joinIPs(e.IPs))
+				if withUpdated {
+					fmt.Fprintf(tw, "%s.local\t%s\t%d\t%s\t%s\t%s\t%s\n",
+						e.Hostname, dash(e.Domain), svc.Port, dash(t), svc.State, joinIPs(e.IPs), formatTime(e.UpdatedAt))
+				} else {
+					fmt.Fprintf(tw, "%s.local\t%s\t%d\t%s\t%s\t%s\n",
+						e.Hostname, dash(e.Domain), svc.Port, dash(t), svc.State, joinIPs(e.IPs))
+				}
 			}
 		}
 	}
 	tw.Flush()
+}
+
+func cmdMonitor(opt client.Options, f cliFlags) {
+	if f.jsonOut {
+		fail(fmt.Errorf("monitor does not support --json"))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	filter := client.FilterOptions{Types: f.types, OnlyOpen: f.open, Domain: f.domain}
+	filteredView := len(f.types) > 0 || f.open || f.domain != ""
+	tty := stdoutIsTTY()
+	first := true
+	var prev []registry.Entry
+	var lastSync time.Time
+
+	err := client.Watch(ctx, opt, client.WatchOptions{Interval: f.interval}, func(u client.MonitorUpdate) {
+		lastSync = u.SyncedAt
+		current := client.FilterEntries(u.Entries, filter)
+		if !first && client.EntriesEqual(prev, current) {
+			prev = current
+			return
+		}
+		if first {
+			if tty {
+				fmt.Print("\x1b[2J\x1b[H")
+			}
+			fmt.Printf("Monitoring mDNS registry (interval %s, synced %s, hosts %d)\n",
+				f.interval, formatTime(lastSync), len(current))
+			printMonitorTable(current, filteredView)
+			first = false
+			prev = current
+			return
+		}
+		visible := map[string]bool{}
+		for _, e := range prev {
+			visible[e.Hostname] = true
+		}
+		for _, e := range current {
+			visible[e.Hostname] = true
+		}
+		var changes []string
+		for _, ev := range u.Events {
+			if visible[ev.Entry.Hostname] {
+				changes = append(changes, ev.Kind+" "+ev.Entry.Hostname)
+			}
+		}
+		if len(changes) == 0 {
+			changes = append(changes, "registry changed")
+		}
+		if tty {
+			fmt.Print("\x1b[2J\x1b[H")
+		} else {
+			fmt.Println()
+		}
+		fmt.Printf("[%s] %s (synced %s)\n", formatTime(u.At), strings.Join(changes, "; "), formatTime(lastSync))
+		printMonitorTable(current, filteredView)
+		prev = current
+	})
+	if err != nil && ctx.Err() == nil {
+		fail(err)
+	}
+}
+
+func printMonitorTable(entries []registry.Entry, filtered bool) {
+	if len(entries) == 0 {
+		if filtered {
+			fmt.Println("no matching services found")
+		} else {
+			fmt.Println("no registered hosts found")
+		}
+		return
+	}
+	printTable(os.Stdout, entries, true)
+}
+
+func stdoutIsTTY() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 func cmdQuery(opt client.Options, f cliFlags, target string) {
@@ -194,16 +304,35 @@ func cmdQuery(opt client.Options, f cliFlags, target string) {
 		fmt.Fprintf(os.Stderr, "no entry matches %q\n", target)
 		os.Exit(1)
 	}
-	for _, e := range matches {
+	results := make([]*client.RefreshResult, len(matches))
+	if !f.noRefresh {
+		refreshMatches(opt, matches, results)
+	}
+	for i, e := range matches {
 		if f.jsonOut {
 			printJSON(e)
 			continue
 		}
-		printEntry(opt, e, f)
+		printEntry(opt, e, f, results[i])
 	}
 }
 
-func printEntry(opt client.Options, e registry.Entry, f cliFlags) {
+// refreshMatches queries each matched hostname through the standard mDNS
+// channel so the system resolver cache observes fresh records.
+func refreshMatches(opt client.Options, matches []registry.Entry, out []*client.RefreshResult) {
+	var wg sync.WaitGroup
+	for i, e := range matches {
+		wg.Add(1)
+		go func(i int, fqdn string) {
+			defer wg.Done()
+			r := client.RefreshSystemResolve(opt, fqdn)
+			out[i] = &r
+		}(i, e.Hostname+".local")
+	}
+	wg.Wait()
+}
+
+func printEntry(opt client.Options, e registry.Entry, f cliFlags, refresh *client.RefreshResult) {
 	fqdn := e.Hostname + ".local"
 	fmt.Printf("Hostname:        %s\n", fqdn)
 	fmt.Printf("OS hostname:     %s\n", dash(e.OSHostname))
@@ -213,15 +342,22 @@ func printEntry(opt client.Options, e registry.Entry, f cliFlags) {
 	fmt.Printf("Origin:          %s\n", e.Origin)
 	fmt.Printf("Updated:         %s\n", formatTime(e.UpdatedAt))
 
-	if f.systemOnly {
-		ips, err := client.SystemResolve(fqdn)
-		fmt.Printf("System resolve:  %s\n", ipResult(ips, err))
-		return
+	if refresh != nil {
+		fmt.Printf("DNS refresh:     %s\n", refreshStatus(opt, refresh))
+		fmt.Printf("System resolve:  %s\n", ipResult(refresh.SystemIPs, refresh.SystemErr))
+		if f.systemOnly {
+			return
+		}
+		fmt.Printf("Client resolve:  %s\n", directResult(refresh))
+	} else {
+		sysIPs, sysErr := client.SystemResolve(fqdn)
+		fmt.Printf("System resolve:  %s\n", ipResult(sysIPs, sysErr))
+		if f.systemOnly {
+			return
+		}
+		cliIPs, cliErr := client.ClientResolve(opt, fqdn)
+		fmt.Printf("Client resolve:  %s\n", ipResult(cliIPs, cliErr))
 	}
-	sysIPs, sysErr := client.SystemResolve(fqdn)
-	fmt.Printf("System resolve:  %s\n", ipResult(sysIPs, sysErr))
-	cliIPs, cliErr := client.ClientResolve(opt, fqdn)
-	fmt.Printf("Client resolve:  %s\n", ipResult(cliIPs, cliErr))
 
 	if len(e.Services) == 0 {
 		fmt.Println("Services:        none configured")
@@ -237,6 +373,24 @@ func printEntry(opt client.Options, e registry.Entry, f cliFlags) {
 		fmt.Printf("  - tcp/%-5d %-28s %-6s checked %s\n",
 			svc.Port, dash(strings.Join(svc.Types, ", ")), state, formatTime(svc.CheckedAt))
 	}
+}
+
+func refreshStatus(opt client.Options, r *client.RefreshResult) string {
+	switch {
+	case r.DirectErr != nil:
+		return "FAIL (" + r.DirectErr.Error() + ")"
+	case len(r.DirectIPs) == 0:
+		return "no mDNS answer"
+	default:
+		return fmt.Sprintf("ok (standard mDNS port %d)", opt.MdnsPort)
+	}
+}
+
+func directResult(r *client.RefreshResult) string {
+	if r.DirectErr != nil || len(r.DirectIPs) == 0 {
+		return ipResult(r.DirectIPs, r.DirectErr)
+	}
+	return ipResult(r.DirectIPs, nil)
 }
 
 func cmdDoctor(opt client.Options, f cliFlags) {
@@ -281,6 +435,9 @@ func ipResult(ips []net.IP, err error) string {
 	if err != nil {
 		return "FAIL (" + err.Error() + ")"
 	}
+	if len(ips) == 0 {
+		return "ok (no records)"
+	}
 	var s []string
 	for _, ip := range ips {
 		s = append(s, ip.String())
@@ -320,7 +477,7 @@ func dash(s string) string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: mdns-cli <list|query|doctor> [flags] [target]")
+	fmt.Fprintln(os.Stderr, "usage: mdns-cli <list|query|monitor|doctor> [flags] [target]")
 }
 
 func fail(err error) {
