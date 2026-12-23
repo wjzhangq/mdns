@@ -113,17 +113,17 @@ func TestLookupsSkippedByFullPoolRetryNextTick(t *testing.T) {
 		return rec.lookup(ctx, fqdn)
 	}})
 	r.Tick(now)
-	if got := r.Tick(now.Add(time.Second)); len(got) != 2 {
-		t.Fatalf("hosts skipped by the full pool should stay due, got %v", got)
+	if got := r.Tick(now.Add(time.Second)); got != nil {
+		t.Fatalf("multicast must not be re-sent for hosts waiting on a lookup, got %v", got)
 	}
 	close(release)
 	r.Wait()
-	if got := r.Tick(now.Add(2 * time.Second)); len(got) != 2 {
-		t.Fatalf("skipped hosts should retry once the pool frees, got %v", got)
-	}
+	r.Tick(now.Add(2 * time.Second))
 	r.Wait()
-	if got := r.Tick(now.Add(3 * time.Second)); got != nil {
-		t.Fatalf("nothing should be due after retries, got %v", got)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.sent) != 1 || len(rec.lookups) != maxLookups+2 {
+		t.Fatalf("sent=%d lookups=%d, want 1 and %d", len(rec.sent), len(rec.lookups), maxLookups+2)
 	}
 }
 

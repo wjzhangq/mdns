@@ -53,6 +53,7 @@ type Refresher struct {
 	mu       sync.Mutex
 	known    map[string]hostState
 	inflight map[string]bool
+	pending  map[string]bool // hostname -> log the result (new/changed)
 	lookups  chan struct{}
 	wg       sync.WaitGroup
 }
@@ -77,7 +78,7 @@ func New(cfg Config) *Refresher {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &Refresher{cfg: cfg, known: map[string]hostState{}, inflight: map[string]bool{}, lookups: make(chan struct{}, maxLookups)}
+	return &Refresher{cfg: cfg, known: map[string]hostState{}, inflight: map[string]bool{}, pending: map[string]bool{}, lookups: make(chan struct{}, maxLookups)}
 }
 
 // Due returns the hostnames that need a refresh at now: hosts never refreshed
@@ -118,55 +119,73 @@ func (r *Refresher) Tick(now time.Time) []string {
 	if len(hosts) > r.cfg.MaxPerTick {
 		hosts = hosts[:r.cfg.MaxPerTick]
 	}
-	if len(hosts) == 0 {
-		return nil
-	}
-	fqdns := make([]string, len(hosts))
-	for i, h := range hosts {
-		fqdns[i] = h + ".local"
-	}
-	if err := r.cfg.Send(fqdns); err != nil {
-		r.cfg.Logf("refresh: mDNS query failed: %v", err)
-		return nil
-	}
-	skipped := r.lookupAll(fqdns, changedSet(changed))
-
 	byHost := map[string]registry.Entry{}
 	for _, e := range entries {
 		byHost[e.Hostname] = e
 	}
+	if len(hosts) > 0 {
+		fqdns := make([]string, len(hosts))
+		for i, h := range hosts {
+			fqdns[i] = h + ".local"
+		}
+		if err := r.cfg.Send(fqdns); err != nil {
+			r.cfg.Logf("refresh: mDNS query failed: %v", err)
+			hosts = nil
+		}
+	}
+	isChanged := changedSet(changed)
 	r.mu.Lock()
 	for _, h := range hosts {
-		// Hosts whose lookup found the pool full stay due and retry next tick.
-		if !skipped[h+".local"] {
-			r.known[h] = hostState{ips: ipsKey(byHost[h].IPs), last: now}
+		r.known[h] = hostState{ips: ipsKey(byHost[h].IPs), last: now}
+		r.pending[h] = r.pending[h] || isChanged[h]
+	}
+	for h := range r.pending {
+		if _, ok := byHost[h]; !ok {
+			delete(r.pending, h)
 		}
 	}
 	r.mu.Unlock()
+	r.startLookups()
+	if len(hosts) == 0 {
+		return nil
+	}
 	return hosts
 }
 
-// lookupAll starts background OS resolver lookups so resolvers that only
-// cache what they asked for themselves (e.g. systemd-resolved) also hold the
-// records. It never blocks; it returns the names skipped because the pool was
-// full. A name whose lookup is still running counts as looked up. Results for
-// new or changed hosts are logged.
-func (r *Refresher) lookupAll(fqdns []string, logged map[string]bool) map[string]bool {
-	skipped := map[string]bool{}
-	for _, fqdn := range fqdns {
+// startLookups starts background OS resolver lookups for pending hosts, so
+// resolvers that only cache what they asked for themselves (e.g.
+// systemd-resolved) also hold the records. It never blocks: hosts that find
+// the pool full stay pending for a later tick without re-sending their
+// multicast query. New or changed hosts go first and their results are logged.
+func (r *Refresher) startLookups() {
+	r.mu.Lock()
+	queue := make([]string, 0, len(r.pending))
+	for h := range r.pending {
+		queue = append(queue, h)
+	}
+	sort.Slice(queue, func(a, b int) bool {
+		if r.pending[queue[a]] != r.pending[queue[b]] {
+			return r.pending[queue[a]]
+		}
+		return queue[a] < queue[b]
+	})
+	r.mu.Unlock()
+	for _, h := range queue {
+		fqdn := h + ".local"
 		r.mu.Lock()
-		busy := r.inflight[fqdn]
-		r.mu.Unlock()
-		if busy {
+		if r.inflight[fqdn] {
+			delete(r.pending, h)
+			r.mu.Unlock()
 			continue
 		}
 		select {
 		case r.lookups <- struct{}{}:
 		default:
-			skipped[fqdn] = true
-			continue
+			r.mu.Unlock()
+			return
 		}
-		r.mu.Lock()
+		log := r.pending[h]
+		delete(r.pending, h)
 		r.inflight[fqdn] = true
 		r.mu.Unlock()
 		r.wg.Add(1)
@@ -189,9 +208,8 @@ func (r *Refresher) lookupAll(fqdns []string, logged map[string]bool) map[string
 				return
 			}
 			r.cfg.Logf("refresh: %s -> %v", fqdn, ips)
-		}(fqdn, logged[strings.TrimSuffix(fqdn, ".local")])
+		}(fqdn, log)
 	}
-	return skipped
 }
 
 // Wait blocks until background lookups have finished.
