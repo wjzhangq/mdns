@@ -318,31 +318,6 @@ func RefreshSystemResolve(opt Options, fqdn string) RefreshResult {
 	return res
 }
 
-// queryDirectIPs performs a standard mDNS query for A and AAAA records of
-// fqdn. The query socket is bound to the mDNS port, so responders answer
-// multicast rather than unicast, making the answer visible to the system
-// responder on the same link.
 func queryDirectIPs(opt Options, fqdn string, timeout time.Duration) ([]net.IP, error) {
-	recs, err := mdns.Query(opt.Iface, opt.Group, opt.MdnsPort, fqdn, mdns.TypeANY, timeout)
-	if err != nil {
-		return nil, err
-	}
-	var ips []net.IP
-	seen := map[string]bool{}
-	for _, r := range recs {
-		if r.Type != mdns.TypeA && r.Type != mdns.TypeAAAA {
-			continue
-		}
-		ip := mdns.ParseIP(r)
-		if ip == nil {
-			continue
-		}
-		key := ip.String()
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		ips = append(ips, ip)
-	}
-	return ips, nil
+	return mdns.QueryIPs(opt.Iface, opt.Group, opt.MdnsPort, fqdn, timeout)
 }

@@ -18,8 +18,10 @@ import (
 	"github.com/wjzhangq/mdns/internal/mdns"
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/ports"
+	"github.com/wjzhangq/mdns/internal/refresh"
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/service"
+	"github.com/wjzhangq/mdns/internal/status"
 	peersync "github.com/wjzhangq/mdns/internal/sync"
 )
 
@@ -54,6 +56,7 @@ func main() {
 }
 
 func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Registry, origin string, ttl time.Duration, sig chan os.Signal) {
+	started := time.Now()
 	var nodes []*peersync.Node
 	for _, ifc := range ifaces {
 		tr, err := peersync.NewTransport(&ifc.Net, cfg.Group, cfg.SyncPort)
@@ -63,10 +66,51 @@ func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Regis
 		nodes = append(nodes, peersync.NewNode(origin, reg, tr, false, cfg.SyncInterval, ttl))
 	}
 	logf("consumer mode: listening on %d interface(s), not publishing", len(nodes))
+
+	st := startStatus(cfg, func() status.Info {
+		return status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List())}
+	})
+
+	stop := make(chan struct{})
+	refresher := refresh.New(refresh.Config{
+		Registry: reg,
+		Send: func(fqdns []string) error {
+			var firstErr error
+			for _, ifc := range ifaces {
+				if err := mdns.SendQuestions(&ifc.Net, cfg.Group, cfg.MdnsPort, fqdns); err != nil && firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", ifc.Net.Name, err)
+				}
+			}
+			return firstErr
+		},
+		Logf: logf,
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		refresher.Run(stop)
+	}()
+
 	<-sig
+	close(stop)
+	<-done
+	if st != nil {
+		st.Close()
+	}
 	for _, n := range nodes {
 		n.Close()
 	}
+}
+
+// startStatus serves the loopback status endpoint on the sync port (TCP). A
+// failure only disables local status reporting.
+func startStatus(cfg config.Config, get func() status.Info) *status.Server {
+	s, err := status.Listen(cfg.SyncPort, get)
+	if err != nil {
+		logf("warning: local status endpoint unavailable: %v", err)
+		return nil
+	}
+	return s
 }
 
 func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.Report, reg *registry.Registry, origin string, ttl time.Duration, sig chan os.Signal) {
@@ -120,6 +164,13 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 		r.Update(txt)
 	}
 	logf("service mode: %s.local (os=%s, services=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Services), len(ifaces))
+	started := time.Now()
+	st := startStatus(cfg, func() status.Info {
+		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List())}
+	})
+	if st != nil {
+		defer st.Close()
+	}
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup

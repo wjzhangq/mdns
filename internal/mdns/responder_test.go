@@ -69,6 +69,42 @@ func TestResponderQuery(t *testing.T) {
 	}
 }
 
+func TestSendQuestionsTriggersMulticastAnswer(t *testing.T) {
+	ifi := testIface(t)
+	const port = 15461
+	r := NewResponder(ResponderConfig{
+		Iface:    ifi,
+		Group:    "224.0.0.251",
+		Port:     port,
+		Hostname: "send-questions-test",
+		IPs:      []net.IP{net.ParseIP("192.0.2.57")},
+		SyncPort: 5354,
+	})
+	if err := r.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	gaddr := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: port}
+	listener, err := net.ListenMulticastUDP("udp4", ifi, gaddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := SendQuestions(ifi, "224.0.0.251", port, []string{r.Hostname() + ".local", "absent-host.local"}); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := collect(listener, 1500*time.Millisecond, func(rec Record) bool {
+		return rec.Name == r.Hostname()+".local" && rec.Type == TypeA
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) == 0 || ParseIP(recs[0]).String() != "192.0.2.57" {
+		t.Fatalf("expected multicast A answer, got %+v", recs)
+	}
+}
+
 func TestMatchReturnsOnlyRelevantRecords(t *testing.T) {
 	r := &Responder{
 		cfg: ResponderConfig{

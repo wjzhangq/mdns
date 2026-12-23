@@ -19,6 +19,7 @@ import (
 	"github.com/wjzhangq/mdns/internal/config"
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/registry"
+	"github.com/wjzhangq/mdns/internal/status"
 )
 
 type cliFlags struct {
@@ -417,6 +418,13 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 		fmt.Printf("  %s\n", h)
 	}
 
+	fmt.Print("Local daemon:    ")
+	if info, err := status.Query(opt.SyncPort, 500*time.Millisecond); err != nil {
+		fmt.Println("none (run `mdnsd consume` so this host's system resolver keeps <host>.local cached)")
+	} else {
+		fmt.Println(describeDaemon(info))
+	}
+
 	entries, err := client.Fetch(opt)
 	if err != nil {
 		fmt.Printf("Registry snapshot: error: %v\n", err)
@@ -428,6 +436,34 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 		sysIPs, sysErr := client.SystemResolve(fqdn)
 		cliIPs, cliErr := client.ClientResolve(opt, fqdn)
 		fmt.Printf("  %-24s system=%-28s client=%s\n", fqdn, ipResult(sysIPs, sysErr), ipResult(cliIPs, cliErr))
+	}
+}
+
+func describeDaemon(info status.Info) string {
+	s := info.Mode
+	if info.Hostname != "" {
+		s += " " + info.Hostname + ".local"
+	}
+	return fmt.Sprintf("%s (pid %d, up %s, %d host(s) cached)", s, info.PID, formatUptime(info.StartedAt, time.Now()), info.Hosts)
+}
+
+func formatUptime(started, now time.Time) string {
+	if started.IsZero() {
+		return "-"
+	}
+	d := now.Sub(started)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
+	default:
+		return fmt.Sprintf("%dd%dh", int(d.Hours())/24, int(d.Hours())%24)
 	}
 }
 

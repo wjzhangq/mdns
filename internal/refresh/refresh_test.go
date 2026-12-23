@@ -1,0 +1,83 @@
+package refresh
+
+import (
+	"context"
+	"net"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wjzhangq/mdns/internal/registry"
+)
+
+type recorder struct {
+	mu      sync.Mutex
+	sent    [][]string
+	lookups []string
+}
+
+func (r *recorder) send(fqdns []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sent = append(r.sent, append([]string(nil), fqdns...))
+	return nil
+}
+
+func (r *recorder) lookup(_ context.Context, fqdn string) ([]net.IP, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lookups = append(r.lookups, fqdn)
+	return nil, nil
+}
+
+func TestTickRefreshesNewChangedAndRenewedHosts(t *testing.T) {
+	reg := registry.New(time.Hour)
+	now := time.Now()
+	reg.Apply(registry.Entry{Origin: "a", Hostname: "dev-a", Seq: 1, IPs: []net.IP{net.ParseIP("10.0.0.1")}}, now)
+	reg.Apply(registry.Entry{Origin: "b", Hostname: "dev-b", Seq: 1, IPs: []net.IP{net.ParseIP("10.0.0.2")}}, now)
+	rec := &recorder{}
+	r := New(Config{Registry: reg, Send: rec.send, Lookup: rec.lookup, Renew: time.Minute})
+
+	if got := r.Tick(now); !reflect.DeepEqual(got, []string{"dev-a", "dev-b"}) {
+		t.Fatalf("first tick = %v", got)
+	}
+	if !reflect.DeepEqual(rec.sent[0], []string{"dev-a.local", "dev-b.local"}) {
+		t.Fatalf("sent = %v", rec.sent)
+	}
+	if len(rec.lookups) != 2 {
+		t.Fatalf("lookups = %v", rec.lookups)
+	}
+	if got := r.Tick(now.Add(time.Second)); got != nil {
+		t.Fatalf("nothing should be due, got %v", got)
+	}
+
+	reg.Apply(registry.Entry{Origin: "b", Hostname: "dev-b", Seq: 2, IPs: []net.IP{net.ParseIP("10.0.0.3")}}, now)
+	if got := r.Tick(now.Add(2 * time.Second)); !reflect.DeepEqual(got, []string{"dev-b"}) {
+		t.Fatalf("ip change tick = %v", got)
+	}
+	if got := r.Tick(now.Add(61 * time.Second)); !reflect.DeepEqual(got, []string{"dev-a"}) {
+		t.Fatalf("renew tick = %v", got)
+	}
+}
+
+func TestTickLimitsBatchAndForgetsRemovedHosts(t *testing.T) {
+	reg := registry.New(time.Hour)
+	now := time.Now()
+	for _, h := range []string{"a", "b", "c"} {
+		reg.Apply(registry.Entry{Origin: h, Hostname: h, Seq: 1}, now)
+	}
+	rec := &recorder{}
+	r := New(Config{Registry: reg, Send: rec.send, Lookup: rec.lookup, MaxPerTick: 2})
+	if got := r.Tick(now); len(got) != 2 {
+		t.Fatalf("first tick = %v", got)
+	}
+	if got := r.Tick(now); !reflect.DeepEqual(got, []string{"c"}) {
+		t.Fatalf("remainder tick = %v", got)
+	}
+	reg.RemoveOrigin("a")
+	r.Due(reg.List(), now)
+	if _, ok := r.known["a"]; ok {
+		t.Fatal("removed host should be forgotten")
+	}
+}

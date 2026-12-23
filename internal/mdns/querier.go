@@ -31,6 +31,81 @@ func Query(iface *net.Interface, group string, port int, name string, qtype uint
 	})
 }
 
+// QueryIPs performs a standard mDNS query for the A and AAAA records of fqdn.
+// The query socket is bound to the mDNS port, so responders answer multicast
+// rather than unicast, making the answer visible to the system responder on
+// the same link.
+func QueryIPs(iface *net.Interface, group string, port int, fqdn string, timeout time.Duration) ([]net.IP, error) {
+	recs, err := Query(iface, group, port, fqdn, TypeANY, timeout)
+	if err != nil {
+		return nil, err
+	}
+	var ips []net.IP
+	seen := map[string]bool{}
+	for _, r := range recs {
+		if r.Type != TypeA && r.Type != TypeAAAA {
+			continue
+		}
+		ip := ParseIP(r)
+		if ip == nil || seen[ip.String()] {
+			continue
+		}
+		seen[ip.String()] = true
+		ips = append(ips, ip)
+	}
+	return ips, nil
+}
+
+// maxQuestionBytes keeps a batched query well inside a single Ethernet frame.
+const maxQuestionBytes = 1200
+
+// SendQuestions multicasts A/AAAA questions for names from the mDNS port
+// without waiting for answers. Responders reply via multicast, so the system
+// mDNS responder on this host observes and caches the records. Names are
+// batched into as few packets as fit.
+func SendQuestions(iface *net.Interface, group string, port int, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	gaddr := &net.UDPAddr{IP: net.ParseIP(group), Port: port}
+	send, err := netutil.ListenReuseUDP(port)
+	if err != nil {
+		return fmt.Errorf("open send socket: %w", err)
+	}
+	defer send.Close()
+	if err := netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(iface)); err != nil {
+		return fmt.Errorf("select multicast interface: %w", err)
+	}
+	flush := func(qs []Question) error {
+		if len(qs) == 0 {
+			return nil
+		}
+		pkt, err := (&Message{Questions: qs}).Marshal()
+		if err != nil {
+			return err
+		}
+		_, err = send.WriteToUDP(pkt, gaddr)
+		return err
+	}
+	var batch []Question
+	size := 12
+	for _, n := range names {
+		name := cleanName(n)
+		cost := 2 * (len(name) + 2 + 4)
+		if len(batch) > 0 && size+cost > maxQuestionBytes {
+			if err := flush(batch); err != nil {
+				return err
+			}
+			batch, size = nil, 12
+		}
+		batch = append(batch,
+			Question{Name: name, Type: TypeA, Class: ClassIN},
+			Question{Name: name, Type: TypeAAAA, Class: ClassIN})
+		size += cost
+	}
+	return flush(batch)
+}
+
 // Browse queries the registration service and returns all records gathered
 // within timeout (PTR, SRV, TXT, A, AAAA).
 func Browse(iface *net.Interface, group string, port int, timeout time.Duration) ([]Record, error) {
