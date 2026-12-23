@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +33,7 @@ type cliFlags struct {
 	verify     bool
 	systemOnly bool
 	noRefresh  bool
+	noVerify   bool
 	interval   time.Duration
 	types      multiFlag
 	open       bool
@@ -64,6 +66,7 @@ func main() {
 	fs.BoolVar(&f.verify, "verify-ports", false, "dial each advertised port from this client")
 	fs.BoolVar(&f.systemOnly, "system", false, "resolve using the OS resolver")
 	fs.BoolVar(&f.noRefresh, "no-refresh", false, "skip standard mDNS cache refresh before query output")
+	fs.BoolVar(&f.noVerify, "no-verify", false, "skip checking which IPs are reachable from this host")
 	fs.DurationVar(&f.interval, "interval", 30*time.Second, "monitor snapshot reconcile interval")
 	fs.Var(&f.types, "type", "filter by service type (repeatable or comma separated)")
 	fs.BoolVar(&f.open, "open", false, "only show open services")
@@ -96,7 +99,7 @@ func main() {
 // reorderArgs moves positional arguments after flags so that flags may be
 // given on either side of the query target.
 func reorderArgs(args []string) []string {
-	boolFlags := map[string]bool{"json": true, "verify-ports": true, "system": true, "open": true, "no-refresh": true}
+	boolFlags := map[string]bool{"json": true, "verify-ports": true, "system": true, "open": true, "no-refresh": true, "no-verify": true}
 	var flagsPart, pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -162,11 +165,12 @@ func cmdList(opt client.Options, f cliFlags) {
 		OnlyOpen: f.open,
 		Domain:   f.domain,
 	})
+	rows := viewEntries(entries, f)
 	if f.jsonOut {
-		printJSON(entries)
+		printJSON(rows)
 		return
 	}
-	if len(entries) == 0 {
+	if len(rows) == 0 {
 		if filtered {
 			fmt.Println("no matching services found")
 		} else {
@@ -174,27 +178,51 @@ func cmdList(opt client.Options, f cliFlags) {
 		}
 		return
 	}
-	printTable(os.Stdout, entries, false)
+	printTable(os.Stdout, rows, false)
+	if !f.noVerify {
+		fmt.Println("IP marks: * reachable from this host, ? not verified (no open port); unmarked = dial failed")
+	}
+}
+
+// viewEntries checks reachability unless --no-verify is set. With --open,
+// only hosts this machine can actually reach are kept.
+func viewEntries(entries []registry.Entry, f cliFlags) []client.ListEntry {
+	if f.noVerify {
+		return client.Wrap(entries)
+	}
+	rows := client.CheckReachability(entries, client.ReachOptions{})
+	if !f.open {
+		return rows
+	}
+	kept := rows[:0]
+	for _, r := range rows {
+		if r.Reachable() {
+			kept = append(kept, r)
+		}
+	}
+	return kept
 }
 
 // printTable renders the shared list/monitor table. Monitor adds an UPDATED
 // column with the entry's own update timestamp.
-func printTable(w io.Writer, entries []registry.Entry, withUpdated bool) {
+func printTable(w io.Writer, rows []client.ListEntry, withUpdated bool) {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	header := "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP"
 	if withUpdated {
-		fmt.Fprintln(tw, "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP\tUPDATED")
-	} else {
-		fmt.Fprintln(tw, "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP")
+		header += "\tUPDATED"
 	}
-	for _, e := range entries {
-		if len(e.Services) == 0 {
+	fmt.Fprintln(tw, header)
+	for _, r := range rows {
+		e := r.Entry
+		line := func(port, svcType, state string) {
+			cols := []string{e.Hostname + ".local", dash(e.Domain), port, dash(svcType), stateLabel(e, state), markedIPs(r)}
 			if withUpdated {
-				fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t%s\t%s\t%s\n",
-					e.Hostname, dash(e.Domain), stateLabel(e, ""), joinIPs(e.IPs), formatTime(e.UpdatedAt))
-			} else {
-				fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t%s\t%s\n",
-					e.Hostname, dash(e.Domain), stateLabel(e, ""), joinIPs(e.IPs))
+				cols = append(cols, formatTime(e.UpdatedAt))
 			}
+			fmt.Fprintln(tw, strings.Join(cols, "\t"))
+		}
+		if len(e.Services) == 0 {
+			line("-", "", "")
 			continue
 		}
 		for _, svc := range e.Services {
@@ -203,17 +231,31 @@ func printTable(w io.Writer, entries []registry.Entry, withUpdated bool) {
 				types = []string{""}
 			}
 			for _, t := range types {
-				if withUpdated {
-					fmt.Fprintf(tw, "%s.local\t%s\t%d\t%s\t%s\t%s\t%s\n",
-						e.Hostname, dash(e.Domain), svc.Port, dash(t), stateLabel(e, svc.State), joinIPs(e.IPs), formatTime(e.UpdatedAt))
-				} else {
-					fmt.Fprintf(tw, "%s.local\t%s\t%d\t%s\t%s\t%s\n",
-						e.Hostname, dash(e.Domain), svc.Port, dash(t), stateLabel(e, svc.State), joinIPs(e.IPs))
-				}
+				line(strconv.Itoa(int(svc.Port)), t, svc.State)
 			}
 		}
 	}
 	tw.Flush()
+}
+
+// markedIPs renders IPs in reachability order: "*" reachable, "?" not
+// verified. Without a reachability check the IPs are shown as published.
+func markedIPs(r client.ListEntry) string {
+	if len(r.Reachability) == 0 {
+		return joinIPs(r.IPs)
+	}
+	parts := make([]string, 0, len(r.Reachability))
+	for _, ip := range r.Reachability {
+		s := ip.IP.String()
+		switch ip.State {
+		case client.ReachOK:
+			s += "*"
+		case client.ReachSameSubnet, client.ReachNotVerified:
+			s += "?"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, ",")
 }
 
 // stateLabel appends a CONFLICT marker to a port state (or "-") when the
@@ -300,7 +342,7 @@ func printMonitorTable(entries []registry.Entry, filtered bool) {
 		}
 		return
 	}
-	printTable(os.Stdout, entries, true)
+	printTable(os.Stdout, client.Wrap(entries), true)
 }
 
 func stdoutIsTTY() bool {
@@ -322,12 +364,16 @@ func cmdQuery(opt client.Options, f cliFlags, target string) {
 	if !f.noRefresh {
 		refreshMatches(opt, matches, results)
 	}
-	for i, e := range matches {
+	rows := client.Wrap(matches)
+	if !f.noVerify {
+		rows = client.CheckReachability(matches, client.ReachOptions{})
+	}
+	for i, r := range rows {
 		if f.jsonOut {
-			printJSON(e)
+			printJSON(r)
 			continue
 		}
-		printEntry(opt, e, f, results[i])
+		printEntry(opt, r, f, results[i])
 	}
 }
 
@@ -346,13 +392,21 @@ func refreshMatches(opt client.Options, matches []registry.Entry, out []*client.
 	wg.Wait()
 }
 
-func printEntry(opt client.Options, e registry.Entry, f cliFlags, refresh *client.RefreshResult) {
+func printEntry(opt client.Options, r client.ListEntry, f cliFlags, refresh *client.RefreshResult) {
+	e := r.Entry
 	fqdn := e.Hostname + ".local"
 	fmt.Printf("Hostname:        %s\n", fqdn)
 	fmt.Printf("OS hostname:     %s\n", dash(e.OSHostname))
 	fmt.Printf("Display name:    %s\n", dash(e.DisplayName))
 	fmt.Printf("Domain:          %s\n", dash(e.Domain))
 	fmt.Printf("IPs:             %s\n", joinIPs(e.IPs))
+	if len(r.Reachability) > 0 {
+		parts := make([]string, 0, len(r.Reachability))
+		for _, ip := range r.Reachability {
+			parts = append(parts, ip.IP.String()+" "+ip.State)
+		}
+		fmt.Printf("Reachability:    %s\n", strings.Join(parts, ", "))
+	}
 	fmt.Printf("Origin:          %s\n", e.Origin)
 	fmt.Printf("Updated:         %s\n", formatTime(e.UpdatedAt))
 	if e.Conflict != nil {
