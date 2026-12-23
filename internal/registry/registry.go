@@ -15,6 +15,7 @@ type Service struct {
 	Types     []string  `json:"types,omitempty"`
 	State     string    `json:"state"` // "open" | "closed"
 	CheckedAt time.Time `json:"checked_at"`
+	ChangedAt time.Time `json:"changed_at"` // last open<->closed transition (or first probe)
 }
 
 // Entry is one published host in the registry.
@@ -27,8 +28,18 @@ type Entry struct {
 	DisplayName string    `json:"display_name,omitempty"`
 	Services    []Service `json:"services,omitempty"`
 	Seq         uint64    `json:"seq"`
+	StartedAt   time.Time `json:"started_at"` // daemon start; changes only on restart
 	UpdatedAt   time.Time `json:"updated_at"`
 	ExpiresAt   time.Time `json:"expires_at,omitempty"`
+	// AgeMs is how long ago the serving registry last heard the origin itself
+	// announce this entry. Receivers expire relayed entries relative to it, so
+	// peers pulling snapshots from each other cannot keep a dead host alive.
+	AgeMs int64 `json:"age_ms,omitempty"`
+	// Conflict is computed by the registry that serves the entry; it is never
+	// trusted from the wire by another registry.
+	Conflict *Conflict `json:"conflict,omitempty"`
+
+	heardAt time.Time
 }
 
 // Clone returns a deep copy safe for concurrent use.
@@ -40,19 +51,30 @@ func (e Entry) Clone() Entry {
 		svc.Types = append([]string(nil), svc.Types...)
 		c.Services[i] = svc
 	}
+	c.Conflict = e.Conflict.Clone()
 	return c
 }
 
 // Registry holds local and remote entries.
 type Registry struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	entries map[string]Entry
-	onLocal func(Entry)
+	mu         sync.Mutex
+	ttl        time.Duration
+	entries    map[string]Entry
+	onLocal    func(Entry)
+	claims     map[string]map[string]Claim // hostname -> origin -> latest claim
+	seqJumps   map[string]time.Time        // hostname -> last suspicious seq jump
+	flagged    map[string]bool             // hostnames already reported to onConflict
+	onConflict func(hostname string, c Conflict)
 }
 
 func New(ttl time.Duration) *Registry {
-	return &Registry{ttl: ttl, entries: map[string]Entry{}}
+	return &Registry{
+		ttl:      ttl,
+		entries:  map[string]Entry{},
+		claims:   map[string]map[string]Claim{},
+		seqJumps: map[string]time.Time{},
+		flagged:  map[string]bool{},
+	}
 }
 
 // SetOnLocalChange registers a callback used to notify the sync layer.
@@ -91,7 +113,9 @@ func (r *Registry) SetLocal(e Entry, now time.Time) Entry {
 	}
 	e.UpdatedAt = now
 	e.ExpiresAt = now.Add(r.ttl)
+	e.heardAt = now
 	r.entries[e.Hostname] = e.Clone()
+	r.recordClaimLocked(e, now)
 	cb := r.onLocal
 	r.mu.Unlock()
 	if cb != nil {
@@ -105,21 +129,94 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	if e.Hostname == "" || e.Origin == "" {
 		return false
 	}
+	heard, alive := r.heardAt(e, now)
+	if !alive {
+		return false
+	}
+	e.Conflict = nil
+	e.AgeMs = 0
+	e.heardAt = heard
+	r.mu.Lock()
+	cur, ok := r.entries[e.Hostname]
+	r.recordClaimLocked(e, now)
+	sameOrigin := ok && cur.Origin == e.Origin
+	if sameOrigin && CompareRuns(e, cur) == 0 && e.Seq > cur.Seq+SeqJumpThreshold {
+		r.seqJumps[e.Hostname] = now
+	}
+	accepted := true
+	if sameOrigin {
+		accepted = SameOriginNewer(e, cur)
+	} else if ok {
+		accepted = !(e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin))
+	}
+	if accepted {
+		e.ExpiresAt = heard.Add(r.ttl)
+		r.entries[e.Hostname] = e.Clone()
+	}
+	newly := r.newConflictLocked(e.Hostname, now)
+	cb := r.onConflict
+	r.mu.Unlock()
+	if newly != nil && cb != nil {
+		cb(e.Hostname, *newly)
+	}
+	return accepted
+}
+
+// CompareRuns orders two entries of the same origin by daemon run: 1 when e
+// is from a later run, -1 when from an earlier one, 0 when the same run or
+// unknown. A new run restarts seq, so seq is only comparable within one run.
+func CompareRuns(e, cur Entry) int {
+	if e.StartedAt.IsZero() || cur.StartedAt.IsZero() || e.StartedAt.Equal(cur.StartedAt) {
+		return 0
+	}
+	if e.StartedAt.After(cur.StartedAt) {
+		return 1
+	}
+	return -1
+}
+
+// SameOriginNewer reports whether e supersedes cur, both from one origin.
+func SameOriginNewer(e, cur Entry) bool {
+	if c := CompareRuns(e, cur); c != 0 {
+		return c > 0
+	}
+	return e.Seq > cur.Seq
+}
+
+// Touch extends the TTL of the stored entry when e repeats it (same origin and
+// seq), so periodic re-announcements keep remote entries alive. It reports
+// whether an entry was refreshed.
+func (r *Registry) Touch(e Entry, now time.Time) bool {
+	heard, alive := r.heardAt(e, now)
+	if !alive {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cur, ok := r.entries[e.Hostname]
-	if ok && cur.Origin == e.Origin {
-		if e.Seq <= cur.Seq {
-			return false
-		}
-	} else if ok {
-		if e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin) {
-			return false
-		}
+	if !ok || cur.Origin != e.Origin || cur.Seq != e.Seq {
+		return false
 	}
-	e.ExpiresAt = now.Add(r.ttl)
-	r.entries[e.Hostname] = e.Clone()
+	if !heard.After(cur.heardAt) {
+		return false
+	}
+	cur.heardAt = heard
+	cur.ExpiresAt = heard.Add(r.ttl)
+	r.entries[e.Hostname] = cur
 	return true
+}
+
+// heardAt converts e's relayed age into the time its origin was last heard,
+// reporting false when that is already a full TTL ago.
+func (r *Registry) heardAt(e Entry, now time.Time) (time.Time, bool) {
+	age := time.Duration(e.AgeMs) * time.Millisecond
+	if age < 0 {
+		age = 0
+	}
+	if age >= r.ttl {
+		return time.Time{}, false
+	}
+	return now.Add(-age), true
 }
 
 // Refresh extends the TTL of all entries owned by origin without changing
@@ -133,7 +230,9 @@ func (r *Registry) Refresh(origin string, now time.Time) bool {
 			continue
 		}
 		e.ExpiresAt = now.Add(r.ttl)
+		e.heardAt = now
 		r.entries[k] = e
+		r.recordClaimLocked(e, now)
 		refreshed = true
 	}
 	return refreshed
@@ -148,6 +247,12 @@ func (r *Registry) RemoveOrigin(origin string) {
 			delete(r.entries, k)
 		}
 	}
+	for host, byOrigin := range r.claims {
+		delete(byOrigin, origin)
+		if len(byOrigin) == 0 {
+			delete(r.claims, host)
+		}
+	}
 }
 
 // Expire removes entries past their TTL.
@@ -159,15 +264,22 @@ func (r *Registry) Expire(now time.Time) {
 			delete(r.entries, k)
 		}
 	}
+	r.pruneConflictsLocked(now)
 }
 
-// List returns a sorted snapshot of all entries.
+// List returns a sorted snapshot of all entries, annotated with conflicts.
 func (r *Registry) List() []Entry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now()
 	out := make([]Entry, 0, len(r.entries))
 	for _, e := range r.entries {
-		out = append(out, e.Clone())
+		c := e.Clone()
+		c.Conflict = r.conflictLocked(e.Hostname, now)
+		if !e.heardAt.IsZero() && now.After(e.heardAt) {
+			c.AgeMs = now.Sub(e.heardAt).Milliseconds()
+		}
+		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
 	return out
@@ -178,10 +290,13 @@ func (r *Registry) Find(q string) []Entry {
 	q = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(q), "."))
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now()
 	var out []Entry
 	for _, e := range r.entries {
 		if entryMatches(e, q) {
-			out = append(out, e.Clone())
+			c := e.Clone()
+			c.Conflict = r.conflictLocked(e.Hostname, now)
+			out = append(out, c)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })

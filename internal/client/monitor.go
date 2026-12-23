@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/registry"
@@ -22,6 +24,7 @@ type MonitorEvent struct {
 	At    time.Time
 	Kind  string
 	Entry registry.Entry
+	Prev  *registry.Entry // state before an update; nil for added/removed
 }
 
 // MonitorUpdate is delivered for the initial snapshot, every successful
@@ -45,7 +48,10 @@ func ContentEqual(a, b registry.Entry) bool {
 	if a.Origin != b.Origin || a.Hostname != b.Hostname ||
 		a.OSHostname != b.OSHostname || a.Domain != b.Domain ||
 		a.DisplayName != b.DisplayName || a.Seq != b.Seq ||
-		!a.UpdatedAt.Equal(b.UpdatedAt) {
+		!a.UpdatedAt.Equal(b.UpdatedAt) || !a.StartedAt.Equal(b.StartedAt) {
+		return false
+	}
+	if ConflictReason(a) != ConflictReason(b) {
 		return false
 	}
 	if !sameStrings(ipStrings(a.IPs), ipStrings(b.IPs)) {
@@ -78,6 +84,14 @@ func EntriesEqual(a, b []registry.Entry) bool {
 		}
 	}
 	return true
+}
+
+// ConflictReason returns the entry's conflict reason, or "" when unflagged.
+func ConflictReason(e registry.Entry) string {
+	if e.Conflict == nil {
+		return ""
+	}
+	return e.Conflict.Reason
 }
 
 func ipStrings(ips []net.IP) []string {
@@ -134,10 +148,11 @@ func (s *monitorState) apply(e registry.Entry, now time.Time) *MonitorEvent {
 		return &MonitorEvent{At: now, Kind: ChangeAdded, Entry: e.Clone()}
 	}
 	if cur.entry.Origin == e.Origin {
-		if e.Seq < cur.entry.Seq {
+		run := registry.CompareRuns(e, cur.entry)
+		if run < 0 || (run == 0 && e.Seq < cur.entry.Seq) {
 			return nil
 		}
-		if e.Seq == cur.entry.Seq {
+		if run == 0 && e.Seq == cur.entry.Seq {
 			cur.seenAt = now
 			if ContentEqual(cur.entry, e) {
 				return nil
@@ -154,7 +169,72 @@ func (s *monitorState) apply(e registry.Entry, now time.Time) *MonitorEvent {
 	if ContentEqual(old, e) {
 		return nil
 	}
-	return &MonitorEvent{At: now, Kind: ChangeUpdated, Entry: e.Clone()}
+	prev := old.Clone()
+	return &MonitorEvent{At: now, Kind: ChangeUpdated, Entry: e.Clone(), Prev: &prev}
+}
+
+// DescribeChange summarizes what differs between prev and cur, e.g.
+// "8080 closed->open", "ips 10.0.0.1->10.0.0.2", "restarted".
+func DescribeChange(prev, cur registry.Entry) []string {
+	var out []string
+	if prev.Origin != cur.Origin {
+		out = append(out, "origin "+prev.Origin+"->"+cur.Origin)
+	} else if !prev.StartedAt.IsZero() && cur.StartedAt.After(prev.StartedAt) {
+		out = append(out, "restarted")
+	}
+	if a, b := ipStrings(prev.IPs), ipStrings(cur.IPs); !sameStrings(a, b) {
+		out = append(out, "ips "+joinOrDash(a)+"->"+joinOrDash(b))
+	}
+	before := map[uint16]string{}
+	for _, s := range prev.Services {
+		before[s.Port] = s.State
+	}
+	after := map[uint16]bool{}
+	for _, s := range cur.Services {
+		after[s.Port] = true
+		was, ok := before[s.Port]
+		switch {
+		case !ok:
+			out = append(out, fmt.Sprintf("%d added (%s)", s.Port, s.State))
+		case was != s.State:
+			out = append(out, fmt.Sprintf("%d %s->%s", s.Port, was, s.State))
+		}
+	}
+	for _, s := range prev.Services {
+		if !after[s.Port] {
+			out = append(out, fmt.Sprintf("%d removed", s.Port))
+		}
+	}
+	if a, b := ConflictReason(prev), ConflictReason(cur); a != b {
+		switch {
+		case b == "":
+			out = append(out, "conflict cleared")
+		default:
+			out = append(out, "conflict "+b)
+		}
+	}
+	if prev.Domain != cur.Domain {
+		out = append(out, "domain "+joinOrDash([]string{prev.Domain})+"->"+joinOrDash([]string{cur.Domain}))
+	}
+	return out
+}
+
+func joinOrDash(s []string) string {
+	j := strings.Join(s, ",")
+	if j == "" {
+		return "-"
+	}
+	return j
+}
+
+// applyAnnounce applies an entry announced by its own origin. Origins never
+// annotate themselves, so a conflict learned from the last snapshot is kept
+// until the next snapshot says otherwise.
+func (s *monitorState) applyAnnounce(e registry.Entry, now time.Time) *MonitorEvent {
+	if cur, ok := s.entries[e.Hostname]; ok && cur.entry.Origin == e.Origin {
+		e.Conflict = cur.entry.Conflict.Clone()
+	}
+	return s.apply(e, now)
 }
 
 func (s *monitorState) applySnapshot(entries []registry.Entry, now time.Time) []MonitorEvent {
@@ -260,7 +340,7 @@ func Watch(ctx context.Context, opt Options, wopt WatchOptions, onChange func(Mo
 					if e.Origin != m.Origin {
 						continue
 					}
-					if ev := st.apply(e, now); ev != nil {
+					if ev := st.applyAnnounce(e, now); ev != nil {
 						events = append(events, *ev)
 					}
 				}

@@ -76,6 +76,52 @@ func TestMonitorStateLifecycle(t *testing.T) {
 	}
 }
 
+func TestMonitorRestartAndChangeDescription(t *testing.T) {
+	now := time.Now()
+	st := newMonitorState(90 * time.Second)
+	e := registry.Entry{
+		Origin: "o1", Hostname: "dev", Seq: 9, StartedAt: now.Add(-time.Hour), UpdatedAt: now,
+		IPs:      []net.IP{net.ParseIP("192.0.2.1")},
+		Services: []registry.Service{{Port: 8080, State: "closed"}, {Port: 22, State: "open"}},
+	}
+	st.apply(e, now)
+	restarted := e.Clone()
+	restarted.Seq = 1
+	restarted.StartedAt = now
+	restarted.IPs = []net.IP{net.ParseIP("192.0.2.2")}
+	restarted.Services = []registry.Service{{Port: 8080, State: "open"}}
+	ev := st.apply(restarted, now)
+	if ev == nil || ev.Kind != ChangeUpdated || ev.Prev == nil {
+		t.Fatalf("restart with lower seq should update, got %+v", ev)
+	}
+	got := DescribeChange(*ev.Prev, ev.Entry)
+	want := []string{"restarted", "ips 192.0.2.1->192.0.2.2", "8080 closed->open", "22 removed"}
+	if len(got) != len(want) {
+		t.Fatalf("DescribeChange = %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("DescribeChange = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestApplyAnnounceKeepsSnapshotConflict(t *testing.T) {
+	now := time.Now()
+	st := newMonitorState(90 * time.Second)
+	e := registry.Entry{Origin: "o1", Hostname: "dev", Seq: 1, UpdatedAt: now,
+		Conflict: &registry.Conflict{Reason: registry.ConflictDuplicate}}
+	st.apply(e, now)
+	plain := e.Clone()
+	plain.Conflict = nil
+	if ev := st.applyAnnounce(plain, now); ev != nil {
+		t.Fatalf("announce without annotation must not clear conflict, got %+v", ev)
+	}
+	if st.list()[0].Conflict == nil {
+		t.Fatal("conflict lost")
+	}
+}
+
 func TestMonitorStateExpiresAndOriginTie(t *testing.T) {
 	now := time.Now()
 	st := newMonitorState(10 * time.Second)

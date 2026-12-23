@@ -4,7 +4,9 @@ package service
 
 import (
 	"fmt"
+	"io"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -41,6 +43,46 @@ WantedBy=multi-user.target
 		return "", fmt.Errorf("systemctl enable: %v: %s", err, out)
 	}
 	return unitPath, nil
+}
+
+// Status returns `systemctl status` output. An inactive unit is not an error.
+func Status() (string, error) {
+	out, err := exec.Command("systemctl", "status", "mdnsd.service", "--no-pager").CombinedOutput()
+	if len(out) > 0 {
+		return string(out), nil
+	}
+	return "", fmt.Errorf("systemctl status: %v", err)
+}
+
+// Restart restarts the unit.
+func Restart() error {
+	if out, err := exec.Command("systemctl", "restart", "mdnsd.service").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl restart: %v: %s", err, out)
+	}
+	return nil
+}
+
+// Logs prints the unit's journal; follow streams until stop is closed.
+func Logs(w io.Writer, lines int, follow bool, stop <-chan struct{}) error {
+	args := []string{"-u", "mdnsd.service", "-n", strconv.Itoa(lines), "--no-pager"}
+	if follow {
+		args = append(args, "-f")
+	}
+	cmd := exec.Command("journalctl", args...)
+	cmd.Stdout, cmd.Stderr = w, w
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("journalctl: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-stop:
+		_ = cmd.Process.Kill()
+		<-done
+		return nil
+	}
 }
 
 // Uninstall stops, disables and removes the unit.

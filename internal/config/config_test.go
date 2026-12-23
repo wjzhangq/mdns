@@ -91,6 +91,20 @@ func TestParseConsumer(t *testing.T) {
 	}
 }
 
+func TestParsePeers(t *testing.T) {
+	cfg, err := ParseArgs([]string{"consume", "--peer", "10.0.0.1,gw.corp:6000", "--peer=10.0.1.1", "--proxy-publish"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ProxyPublish || strings.Join(cfg.Peers, " ") != "10.0.0.1 gw.corp:6000 10.0.1.1" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	cfg, err = ParseArgs([]string{"serve", "--host", "h", "--peer", "10.0.0.1"})
+	if err != nil || len(cfg.Peers) != 1 {
+		t.Fatalf("serve peers: %+v %v", cfg, err)
+	}
+}
+
 func TestParseErrors(t *testing.T) {
 	cases := [][]string{
 		nil,
@@ -107,6 +121,10 @@ func TestParseErrors(t *testing.T) {
 		{"consume", "--name", "x"},
 		{"serve", "--host", "h", "--group", "192.0.2.1"},
 		{"consume", "--group", "192.0.2.1"},
+		{"consume", "--proxy-publish"},
+		{"serve", "--host", "h", "--proxy-publish", "--peer", "10.0.0.1"},
+		{"serve", "--host", "h", "--peer", "10.0.0.1:99999"},
+		{"consume", "--peer", ":5354"},
 	}
 	for _, c := range cases {
 		if _, err := ParseArgs(c); err == nil {

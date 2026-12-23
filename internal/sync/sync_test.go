@@ -121,6 +121,30 @@ func TestConsumerDoesNotRespondAndByeRemoves(t *testing.T) {
 	}
 }
 
+func TestSnapshotClaimsMarkDisagreement(t *testing.T) {
+	now := time.Now()
+	claims := map[string]map[string]registry.Claim{}
+	addClaims(claims, registry.Entry{Origin: "a", Hostname: "dev", Seq: 3}, now)
+	if e := withClaims(registry.Entry{Origin: "a", Hostname: "dev"}, claims["dev"]); e.Conflict != nil {
+		t.Fatalf("single responder view must not conflict: %+v", e.Conflict)
+	}
+	addClaims(claims, registry.Entry{Origin: "b", Hostname: "dev", Seq: 1}, now)
+	e := withClaims(registry.Entry{Origin: "a", Hostname: "dev"}, claims["dev"])
+	if e.Conflict == nil || e.Conflict.Reason != registry.ConflictDuplicate || len(e.Conflict.Claims) != 2 {
+		t.Fatalf("expected duplicate conflict, got %+v", e.Conflict)
+	}
+
+	// A responder's own annotation carries claimants the client never heard.
+	claims = map[string]map[string]registry.Claim{}
+	addClaims(claims, registry.Entry{Origin: "a", Hostname: "dev", Conflict: &registry.Conflict{
+		Reason: registry.ConflictDuplicate,
+		Claims: []registry.Claim{{Origin: "a"}, {Origin: "c"}},
+	}}, now)
+	if e := withClaims(registry.Entry{Origin: "a", Hostname: "dev"}, claims["dev"]); e.Conflict == nil || len(e.Conflict.Claims) != 2 {
+		t.Fatalf("annotated claims should be kept, got %+v", e.Conflict)
+	}
+}
+
 func TestValidReplyAddr(t *testing.T) {
 	src := net.ParseIP("192.0.2.10")
 	if !validReplyAddr("192.0.2.10:40000", src) {

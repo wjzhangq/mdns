@@ -20,6 +20,7 @@ type Options struct {
 	MdnsPort int
 	SyncPort int
 	Timeout  time.Duration
+	Peers    []string // extra sync nodes on other subnets ("host[:port]")
 }
 
 // Fetch returns the aggregated registry, preferring the sync snapshot channel
@@ -28,7 +29,7 @@ func Fetch(opt Options) ([]registry.Entry, error) {
 	if opt.Timeout <= 0 {
 		opt.Timeout = 1500 * time.Millisecond
 	}
-	entries, err := sync.RequestSnapshot(opt.Iface, opt.Group, opt.SyncPort, opt.Timeout)
+	entries, err := sync.RequestSnapshotWithPeers(opt.Iface, opt.Group, opt.SyncPort, opt.Peers, opt.Timeout)
 	if err == nil && len(entries) > 0 {
 		return entries, nil
 	}
@@ -318,31 +319,6 @@ func RefreshSystemResolve(opt Options, fqdn string) RefreshResult {
 	return res
 }
 
-// queryDirectIPs performs a standard mDNS query for A and AAAA records of
-// fqdn. The query socket is bound to the mDNS port, so responders answer
-// multicast rather than unicast, making the answer visible to the system
-// responder on the same link.
 func queryDirectIPs(opt Options, fqdn string, timeout time.Duration) ([]net.IP, error) {
-	recs, err := mdns.Query(opt.Iface, opt.Group, opt.MdnsPort, fqdn, mdns.TypeANY, timeout)
-	if err != nil {
-		return nil, err
-	}
-	var ips []net.IP
-	seen := map[string]bool{}
-	for _, r := range recs {
-		if r.Type != mdns.TypeA && r.Type != mdns.TypeAAAA {
-			continue
-		}
-		ip := mdns.ParseIP(r)
-		if ip == nil {
-			continue
-		}
-		key := ip.String()
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		ips = append(ips, ip)
-	}
-	return ips, nil
+	return mdns.QueryIPs(opt.Iface, opt.Group, opt.MdnsPort, fqdn, timeout)
 }

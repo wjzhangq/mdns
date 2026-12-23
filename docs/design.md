@@ -13,6 +13,20 @@ platform-specific code lives.
 - `mdnsd consume [flags]` — consumer mode.
   - Joins the sync channel, listens to announcements, caches the registry **in
     memory only**. Never publishes and never answers snapshot requests.
+  - Keeps this host's system mDNS cache warm (`internal/refresh`): new or
+    changed hosts are queried immediately, every host is re-queried every 60s,
+    at most 32 hosts per 1s tick. Questions are batched A/AAAA queries
+    (~1200-byte packets) sent from source port 5353, so answers come back
+    multicast and the OS responder caches them; each host is also looked up
+    through the OS resolver. Only new/changed results are logged.
+  - `--proxy-publish` (requires `--peer`): see "Cross-subnet".
+- Both modes serve a read-only status line on TCP `127.0.0.1:<sync-port>`
+  (`internal/status`): `{mode, hostname, pid, started_at, hosts, conflicts,
+  peers, proxied}`. `mdnsd service status` and `mdns-cli doctor` read it.
+- `mdnsd service install|uninstall|status|restart|logs` manages the OS
+  service (systemd / launchd LaunchAgent / scheduled task). Logs: journald,
+  `~/Library/Logs/mdnsd.log`, `%ProgramData%\mdnsd\mdnsd.log`; `--log-file`
+  mirrors stderr to a file rotated to `.1` above 10MB.
 - Interface/address narrowing: `--iface` picks explicit interfaces (virtual-name
   filtering is skipped for explicit names); `--ip` restricts published
   addresses and must be assigned to the selected interface(s). With only
@@ -30,7 +44,17 @@ platform-specific code lives.
     merge rules, refreshes TTL on every announce (even equal `seq`), and
     reconciles with a periodic snapshot (default 30s) as a fallback. Entries
     expire after 90s without refresh. It redraws a human-readable table with an
-    `UPDATED` column only when content changes; no JSON stream.
+    `UPDATED` column only when content changes; no JSON stream. Update lines
+    describe the change (`restarted`, `ips a->b`, `8080 closed->open`,
+    `conflict duplicate-hostname`, ...).
+  - `list` checks which published IPs this host can reach: up to 2 open
+    service ports per IP are dialed (300ms per dial, 2s total, 32 workers);
+    IPs are reordered reachable-first and marked `*` (reachable) / `?` (no open
+    port to dial, or not finished within the budget). `--open` additionally
+    drops hosts whose every IP was dialed and failed; `--no-verify` skips the
+    check.
+  - `--peer host[:port]` also sends unicast snapshot requests to sync nodes on
+    other subnets (see "Cross-subnet").
 
 ## mDNS records (port 5353, group 224.0.0.251)
 
@@ -64,10 +88,53 @@ Message `type` values:
 - `bye{origin}`: graceful shutdown; receivers drop entries of that origin.
 
 Merge rule: key = hostname; higher `seq` wins; equal `seq` breaks ties by
-origin. Entries expire after `3 × sync-interval` without refresh (minimum 6s);
-a node's periodic announce refreshes the TTL of its local entry. Announce
-entries must carry `origin` equal to the message origin, and snapshot replies
-are only sent when `reply_addr` matches the source IP of the request.
+origin. An entry from the same origin with a later `started_at` replaces the
+current one regardless of `seq` (daemon restart). Entries expire after
+`3 × sync-interval` without refresh (minimum 6s); a repeated announce with the
+same `seq` renews the TTL. Announce entries must carry `origin` equal to the
+message origin, and snapshot replies are only sent when `reply_addr` matches
+the source IP of the request. Senders finish in-flight announce bursts before
+sending `bye`, so a late announce cannot resurrect a departed node.
+
+Entry fields beyond hostname/IPs/services:
+
+- `started_at`: when the origin daemon started (shown as `UPTIME`).
+- `services[].changed_at`: last open/closed transition of that port.
+- `age_ms`: in snapshots, how long ago the sender last heard the origin
+  directly. Receivers set `expires_at = now - age_ms + ttl` and drop entries
+  already older than the TTL, so peers relaying each other's snapshots cannot
+  keep a dead host alive.
+- `conflict`: computed by the receiver, never trusted from the wire.
+
+Conflicts are marked, never enforced. Each registry remembers every
+`(hostname, origin)` claim seen within the TTL. Two live origins claiming one
+hostname mark the entry `duplicate-hostname`; a `seq` jump above 1000 from the
+same origin marks `seq-jump`. The marker lists each claim (origin, IPs, seq)
+and is logged once by `mdnsd`. Snapshot readers synthesize the same marker
+when responders disagree about a hostname.
+
+## Cross-subnet
+
+Multicast stays on one link. `--peer host[:port]` (repeatable or comma
+separated; default port = `--sync-port`) bridges links with unicast on the
+sync port:
+
+- Every node with peers pulls each peer's aggregated snapshot every
+  `--sync-interval` from a dedicated ephemeral socket (`reply_addr` is the
+  routed source IP, so NAT between peers is not supported).
+- Service nodes also push their announces and `bye` to peers.
+- Only service nodes answer, so a peer must run `mdnsd serve`.
+- `mdns-cli --peer` sends the same unicast requests alongside the link
+  request; the collection window ends early only after every peer answered.
+
+`mdnsd consume --peer ... --proxy-publish` (`internal/proxy`) republishes
+peer-learned hosts on its link so system resolvers there can resolve them.
+A host is proxied only if none of its IPs is inside any local interface
+subnet and no conflicting claim has an on-link IP; at most 64 hosts. Records
+are the normal A/AAAA/PTR/SRV/TXT set with the remote IPs and
+`TXT via=<proxy origin>`; IP changes re-announce, removal sends goodbye. Only
+sync-learned entries are proxied (never mDNS observations), so facing
+proxies cannot loop.
 
 ## Services and port status
 
@@ -75,7 +142,7 @@ are only sent when `reply_addr` matches the source IP of the request.
   service types are lowercase tokens matching `[a-z0-9][a-z0-9._-]{0,31}`
   (recommended: `http`, `https`, `ssh`, `openai-compatible`, `video`, `rtsp`).
   A port may carry several types and shares one open/closed state.
-- Entries carry `services` in sync JSON: `{port, types, state, checked_at}`.
+- Entries carry `services` in sync JSON: `{port, types, state, checked_at, changed_at}`.
   Mixed-version nodes may drop `services` when relaying snapshots; consumers
   treat a missing field as untyped services.
 - `svc=` TXT encoding is `port:type+type:state` per item (comma separated);

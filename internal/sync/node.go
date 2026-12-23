@@ -17,14 +17,21 @@ type Node struct {
 	interval time.Duration
 	ttl      time.Duration
 
-	mu    sync.Mutex
-	local registry.Entry
-	seq   uint64
+	mu     sync.Mutex
+	local  registry.Entry
+	seq    uint64
+	closed bool
 
 	announceCh chan struct{}
 	stop       chan struct{}
 	done       chan struct{}
 	once       sync.Once
+	senders    sync.WaitGroup // announce goroutines; drained before bye
+
+	peerConn *net.UDPConn
+	peers    []string
+	peerPort int
+	peerWG   sync.WaitGroup
 }
 
 // NewNode starts the sync loop. If respond is false the node is a consumer:
@@ -43,7 +50,11 @@ func NewNode(origin string, reg *registry.Registry, tr *Transport, respond bool,
 	}
 	go n.loop()
 	if respond {
-		go n.announceLoop()
+		n.senders.Add(1)
+		go func() {
+			defer n.senders.Done()
+			n.announceLoop()
+		}()
 	}
 	return n
 }
@@ -56,11 +67,18 @@ func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
 	n.seq = e.Seq
 	e.UpdatedAt = now
 	n.local = e
+	burst := n.respond && !n.closed
+	if burst {
+		n.senders.Add(1)
+	}
 	n.mu.Unlock()
 	// Keep the local entry fresh in the registry too.
 	n.Reg.Apply(e, now)
-	if n.respond {
-		go n.announceBurst()
+	if burst {
+		go func() {
+			defer n.senders.Done()
+			n.announceBurst()
+		}()
 	}
 	return e
 }
@@ -79,18 +97,43 @@ func (n *Node) AnnounceNow() {
 // Close sends goodbye and stops the node.
 func (n *Node) Close() {
 	n.once.Do(func() {
+		n.mu.Lock()
+		n.closed = true
+		n.mu.Unlock()
+		close(n.stop)
+		// A late announce after bye would re-add the entry on receivers.
+		n.senders.Wait()
 		if n.respond {
 			n.mu.Lock()
 			e := n.local
 			n.mu.Unlock()
 			if e.Hostname != "" {
-				_ = n.tr.SendMulticast(Message{Type: TypeBye, Origin: n.Origin})
+				n.send(Message{Type: TypeBye, Origin: n.Origin})
 			}
 		}
-		close(n.stop)
+		n.mu.Lock()
+		pc := n.peerConn
+		n.mu.Unlock()
+		if pc != nil {
+			pc.Close()
+		}
+		n.peerWG.Wait()
 		n.tr.Close()
 		<-n.done
 	})
+}
+
+// send multicasts m on the link and pushes it to configured peers.
+func (n *Node) send(m Message) {
+	_ = n.tr.SendMulticast(m)
+	n.sendPeers(m)
+}
+
+// Peers returns the configured peers.
+func (n *Node) Peers() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.peers...)
 }
 
 func (n *Node) announceLoop() {
@@ -119,7 +162,7 @@ func (n *Node) refreshAndAnnounce() {
 	if !n.Reg.Refresh(n.Origin, now) {
 		n.Reg.Apply(e, now)
 	}
-	_ = n.tr.SendMulticast(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
+	n.send(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
 }
 
 func (n *Node) announceBurst() {
@@ -135,10 +178,15 @@ func (n *Node) announceBurst() {
 			return
 		case <-time.After(d):
 		}
+		select {
+		case <-n.stop:
+			return
+		default:
+		}
 		if i == 0 {
 			n.Reg.Apply(e, time.Now())
 		}
-		_ = n.tr.SendMulticast(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
+		n.send(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
 	}
 }
 
@@ -182,6 +230,12 @@ func (n *Node) readLoop() {
 	}
 }
 
+func (n *Node) applyRemote(e registry.Entry, now time.Time) {
+	if !n.Reg.Apply(e, now) {
+		n.Reg.Touch(e, now)
+	}
+}
+
 func (n *Node) handle(m Message, srcIP net.IP) {
 	now := time.Now()
 	switch m.Type {
@@ -193,7 +247,7 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 			if e.Origin != m.Origin || e.Origin == n.Origin {
 				continue
 			}
-			n.Reg.Apply(e, now)
+			n.applyRemote(e, now)
 		}
 	case TypeSnapshot:
 		if m.Origin == n.Origin {
@@ -203,7 +257,7 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 			if e.Origin == n.Origin {
 				continue
 			}
-			n.Reg.Apply(e, now)
+			n.applyRemote(e, now)
 		}
 	case TypeBye:
 		if m.Origin != n.Origin {

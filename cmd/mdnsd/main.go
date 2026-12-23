@@ -3,7 +3,9 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -18,8 +20,11 @@ import (
 	"github.com/wjzhangq/mdns/internal/mdns"
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/ports"
+	"github.com/wjzhangq/mdns/internal/proxy"
+	"github.com/wjzhangq/mdns/internal/refresh"
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/service"
+	"github.com/wjzhangq/mdns/internal/status"
 	peersync "github.com/wjzhangq/mdns/internal/sync"
 )
 
@@ -32,6 +37,9 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	if err := openLog(cfg.LogFile); err != nil {
+		fatal(fmt.Errorf("open log file: %w", err))
+	}
 	ifaces, reports, err := platform.SelectWithIPs(cfg.Ifaces, cfg.IPs)
 	if err != nil {
 		fatal(err)
@@ -42,6 +50,9 @@ func main() {
 	}
 	reg := registry.New(ttl)
 	origin := loadOrigin(cfg.StateDir)
+	reg.SetOnConflict(func(host string, c registry.Conflict) {
+		logf("warning: %s", describeConflict(host, c, origin))
+	})
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -54,6 +65,7 @@ func main() {
 }
 
 func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Registry, origin string, ttl time.Duration, sig chan os.Signal) {
+	started := time.Now()
 	var nodes []*peersync.Node
 	for _, ifc := range ifaces {
 		tr, err := peersync.NewTransport(&ifc.Net, cfg.Group, cfg.SyncPort)
@@ -63,10 +75,82 @@ func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Regis
 		nodes = append(nodes, peersync.NewNode(origin, reg, tr, false, cfg.SyncInterval, ttl))
 	}
 	logf("consumer mode: listening on %d interface(s), not publishing", len(nodes))
+	if err := nodes[0].StartPeers(cfg.Peers, cfg.SyncPort); err != nil {
+		fatal(err)
+	}
+	if len(cfg.Peers) > 0 {
+		logf("pulling registries from peers: %s", strings.Join(cfg.Peers, ","))
+	}
+
+	stop := make(chan struct{})
+	var proxyPub *proxy.Publisher
+	proxyDone := make(chan struct{})
+	if cfg.ProxyPublish {
+		netIfaces := make([]*net.Interface, len(ifaces))
+		for i := range ifaces {
+			netIfaces[i] = &ifaces[i].Net
+		}
+		proxyPub = proxy.New(proxy.Config{
+			Registry: reg, Ifaces: netIfaces, Group: cfg.Group,
+			MdnsPort: cfg.MdnsPort, SyncPort: cfg.SyncPort, Origin: origin, Logf: logf,
+		})
+		go func() {
+			defer close(proxyDone)
+			proxyPub.Run(stop)
+		}()
+		logf("proxy-publish: hosts learned from peers on other subnets are published on this link")
+	} else {
+		close(proxyDone)
+	}
+
+	st := startStatus(cfg, func() status.Info {
+		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers}
+		if proxyPub != nil {
+			info.Proxied = proxyPub.Hostnames()
+		}
+		return info
+	})
+
+	refresher := refresh.New(refresh.Config{
+		Registry: reg,
+		Send: func(fqdns []string) error {
+			var firstErr error
+			for _, ifc := range ifaces {
+				if err := mdns.SendQuestions(&ifc.Net, cfg.Group, cfg.MdnsPort, fqdns); err != nil && firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", ifc.Net.Name, err)
+				}
+			}
+			return firstErr
+		},
+		Logf: logf,
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		refresher.Run(stop)
+	}()
+
 	<-sig
+	close(stop)
+	<-done
+	<-proxyDone
+	if st != nil {
+		st.Close()
+	}
 	for _, n := range nodes {
 		n.Close()
 	}
+}
+
+// startStatus serves the loopback status endpoint on the sync port (TCP). A
+// failure only disables local status reporting.
+func startStatus(cfg config.Config, get func() status.Info) *status.Server {
+	s, err := status.Listen(cfg.SyncPort, get)
+	if err != nil {
+		logf("warning: local status endpoint unavailable: %v", err)
+		return nil
+	}
+	return s
 }
 
 func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.Report, reg *registry.Registry, origin string, ttl time.Duration, sig chan os.Signal) {
@@ -82,7 +166,8 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 		IPs:         ips,
 		Domain:      cfg.Domain,
 		DisplayName: cfg.Name,
-		Services:    servicesFor(cfg, ports.ProbeAll(cfg.Ports(), ips, ports.DefaultTimeout)),
+		Services:    withChangeTimes(nil, servicesFor(cfg, ports.ProbeAll(cfg.Ports(), ips, ports.DefaultTimeout))),
+		StartedAt:   time.Now(),
 	}
 
 	if err := platform.MulticastSelfCheck(&ifaces[0].Net, cfg.Group); err != nil {
@@ -103,6 +188,13 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 		fatal(err)
 	}
 	node := peersync.NewNode(origin, reg, tr, true, cfg.SyncInterval, ttl)
+	if err := node.StartPeers(cfg.Peers, cfg.SyncPort); err != nil {
+		closeResponders(responders)
+		fatal(err)
+	}
+	if len(cfg.Peers) > 0 {
+		logf("exchanging registries with peers: %s", strings.Join(cfg.Peers, ","))
+	}
 	entry = node.SetLocal(entry, time.Now())
 
 	rt := &serviceRuntime{
@@ -120,6 +212,13 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 		r.Update(txt)
 	}
 	logf("service mode: %s.local (os=%s, services=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Services), len(ifaces))
+	started := entry.StartedAt
+	st := startStatus(cfg, func() status.Info {
+		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers}
+	})
+	if st != nil {
+		defer st.Close()
+	}
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -200,7 +299,7 @@ func (s *serviceRuntime) portMonitor(stop <-chan struct{}) {
 				if !ports.Changed(e.Services, fresh) {
 					return false
 				}
-				e.Services = fresh
+				e.Services = withChangeTimes(e.Services, fresh)
 				return true
 			})
 			if changed {
@@ -404,6 +503,25 @@ func servicesFor(cfg config.Config, probed []registry.Service) []registry.Servic
 	return out
 }
 
+// withChangeTimes stamps ChangedAt on fresh probe results: a port keeps its
+// previous ChangedAt while its state is unchanged, otherwise the probe time.
+func withChangeTimes(prev, fresh []registry.Service) []registry.Service {
+	old := map[uint16]registry.Service{}
+	for _, s := range prev {
+		old[s.Port] = s
+	}
+	out := make([]registry.Service, len(fresh))
+	for i, s := range fresh {
+		if p, ok := old[s.Port]; ok && p.State == s.State && !p.ChangedAt.IsZero() {
+			s.ChangedAt = p.ChangedAt
+		} else {
+			s.ChangedAt = s.CheckedAt
+		}
+		out[i] = s
+	}
+	return out
+}
+
 func compactPorts(list []registry.Service) string {
 	parts := make([]string, 0, len(list))
 	for _, p := range list {
@@ -428,6 +546,28 @@ func compactServices(list []registry.Service) string {
 		parts = append(parts, fmt.Sprintf("%d:%s:%s", p.Port, strings.Join(p.Types, "+"), state))
 	}
 	return strings.Join(parts, ",")
+}
+
+func describeConflict(host string, c registry.Conflict, self string) string {
+	parts := make([]string, 0, len(c.Claims))
+	ownName := false
+	for _, cl := range c.Claims {
+		ips := make([]string, 0, len(cl.IPs))
+		for _, ip := range cl.IPs {
+			ips = append(ips, ip.String())
+		}
+		label := cl.Origin
+		if cl.Origin == self {
+			label += "(self)"
+			ownName = true
+		}
+		parts = append(parts, fmt.Sprintf("%s seq=%d ips=[%s]", label, cl.Seq, strings.Join(ips, ",")))
+	}
+	msg := fmt.Sprintf("hostname conflict on %s.local (%s): %s", host, c.Reason, strings.Join(parts, "; "))
+	if ownName {
+		msg += " -- another node is announcing this host's name"
+	}
+	return msg
 }
 
 func osHostname() string {
@@ -468,26 +608,29 @@ func newOrigin() string {
 	return hex.EncodeToString(buf)
 }
 
+const serviceUsage = `usage:
+  mdnsd service install -- <serve|consume> [flags...]
+  mdnsd service uninstall
+  mdnsd service status [--sync-port N]
+  mdnsd service restart
+  mdnsd service logs [-n LINES] [-f]`
+
 func runServiceCmd(args []string) {
 	if len(args) == 0 {
-		fatal(fmt.Errorf("usage: mdnsd service install -- <serve args...> | mdnsd service uninstall"))
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		fatal(err)
+		fatal(fmt.Errorf("%s", serviceUsage))
 	}
 	switch args[0] {
 	case "install":
+		exe, err := os.Executable()
+		if err != nil {
+			fatal(err)
+		}
 		rest := args[1:]
 		if len(rest) > 0 && rest[0] == "--" {
 			rest = rest[1:]
 		}
-		cfg, err := config.ParseArgs(rest)
-		if err != nil {
+		if _, err := config.ParseArgs(rest); err != nil {
 			fatal(err)
-		}
-		if cfg.Mode != config.ModeService {
-			fatal(fmt.Errorf("service install requires serve arguments"))
 		}
 		path, err := service.Install(exe, rest)
 		if err != nil {
@@ -499,16 +642,94 @@ func runServiceCmd(args []string) {
 			fatal(err)
 		}
 		logf("uninstalled service")
+	case "status":
+		fs := flag.NewFlagSet("service status", flag.ExitOnError)
+		syncPort := fs.Int("sync-port", config.DefaultSyncPort, "sync port the daemon was started with")
+		_ = fs.Parse(args[1:])
+		out, err := service.Status()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "service manager: %v\n", err)
+		} else {
+			fmt.Print(out)
+			if !strings.HasSuffix(out, "\n") {
+				fmt.Println()
+			}
+		}
+		if info, qerr := status.Query(*syncPort, time.Second); qerr != nil {
+			fmt.Println("Local daemon: not responding on 127.0.0.1:" + strconv.Itoa(*syncPort))
+		} else {
+			fmt.Println("Local daemon: " + describeStatus(info))
+		}
+	case "restart":
+		if err := service.Restart(); err != nil {
+			fatal(err)
+		}
+		logf("service restarted")
+	case "logs":
+		fs := flag.NewFlagSet("service logs", flag.ExitOnError)
+		lines := fs.Int("n", 200, "number of lines to show")
+		follow := fs.Bool("f", false, "follow the log")
+		_ = fs.Parse(args[1:])
+		stop := make(chan struct{})
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-sig
+			close(stop)
+		}()
+		if err := service.Logs(os.Stdout, *lines, *follow, stop); err != nil {
+			fatal(err)
+		}
 	default:
-		fatal(fmt.Errorf("unknown service command %q", args[0]))
+		fatal(fmt.Errorf("unknown service command %q\n%s", args[0], serviceUsage))
 	}
 }
 
+func describeStatus(info status.Info) string {
+	name := info.Mode
+	if info.Hostname != "" {
+		name += " " + info.Hostname + ".local"
+	}
+	s := fmt.Sprintf("%s (pid %d, since %s, %d host(s) known", name, info.PID, info.StartedAt.Local().Format("2006-01-02 15:04:05"), info.Hosts)
+	if len(info.Conflicts) > 0 {
+		s += ", conflicts: " + strings.Join(info.Conflicts, ",")
+	}
+	if len(info.Peers) > 0 {
+		s += ", peers: " + strings.Join(info.Peers, ",")
+	}
+	if len(info.Proxied) > 0 {
+		s += fmt.Sprintf(", proxying %d host(s)", len(info.Proxied))
+	}
+	return s + ")"
+}
+
+// maxLogSize triggers a single-step rotation (<file>.1), so an unattended
+// service cannot fill the disk.
+const maxLogSize = 10 << 20
+
+var logOut io.Writer = os.Stderr
+
+// openLog mirrors log output to path in addition to stderr.
+func openLog(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := openRotating(path, maxLogSize)
+	if err != nil {
+		return err
+	}
+	logOut = io.MultiWriter(os.Stderr, f)
+	return nil
+}
+
 func logf(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "mdnsd: "+format+"\n", a...)
+	fmt.Fprintf(logOut, "%s mdnsd: "+format+"\n", append([]any{time.Now().Format("2006-01-02 15:04:05")}, a...)...)
 }
 
 func fatal(err error) {
-	fmt.Fprintf(os.Stderr, "mdnsd: error: %v\n", err)
+	logf("error: %v", err)
 	os.Exit(1)
 }

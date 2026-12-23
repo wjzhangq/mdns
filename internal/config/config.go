@@ -52,6 +52,12 @@ type Config struct {
 	MdnsPort     int
 	SyncPort     int
 	StateDir     string
+	LogFile      string
+	// Peers are sync nodes on other subnets ("host" or "host:port").
+	Peers []string
+	// ProxyPublish (consume only) publishes peer-learned hosts that are off
+	// every local subnet as mDNS records on this link.
+	ProxyPublish bool
 }
 
 // Ports returns the configured ports in declaration order.
@@ -94,6 +100,13 @@ func ParseArgs(args []string) (Config, error) {
 			return cfg, fmt.Errorf("unexpected argument %q", a)
 		}
 		key := strings.TrimLeft(a, "-")
+		if key == "proxy-publish" {
+			if cfg.Mode != ModeConsumer {
+				return cfg, fmt.Errorf("--proxy-publish is only valid for consume")
+			}
+			cfg.ProxyPublish = true
+			continue
+		}
 		val := ""
 		if j := strings.IndexByte(key, '='); j >= 0 {
 			val = key[j+1:]
@@ -147,6 +160,10 @@ func ParseArgs(args []string) (Config, error) {
 			cfg.Group = val
 		case "state-dir":
 			cfg.StateDir = val
+		case "log-file":
+			cfg.LogFile = val
+		case "peer":
+			cfg.Peers = append(cfg.Peers, splitList(val)...)
 		case "mdns-port":
 			n, err := strconv.Atoi(val)
 			if err != nil || n <= 0 || n > 65535 {
@@ -289,14 +306,39 @@ func (c *Config) Validate() error {
 	if gip := net.ParseIP(c.Group); gip == nil || !gip.IsMulticast() {
 		return fmt.Errorf("invalid multicast group %q", c.Group)
 	}
+	for _, p := range c.Peers {
+		if err := validPeer(p); err != nil {
+			return err
+		}
+	}
 	if c.Mode == ModeConsumer {
 		if c.Hostname != "" || c.Name != "" || c.Domain != "" || len(c.Services) > 0 {
 			return fmt.Errorf("consume mode accepts no host/name/domain/service")
+		}
+		if c.ProxyPublish && len(c.Peers) == 0 {
+			return fmt.Errorf("--proxy-publish needs at least one --peer (hosts on other subnets are only learned from peers)")
 		}
 		return nil
 	}
 	if len(c.Hostname) > 63 || !hostnameRe.MatchString(c.Hostname) {
 		return fmt.Errorf("invalid hostname %q", c.Hostname)
+	}
+	return nil
+}
+
+// validPeer accepts "host" or "host:port" with a non-empty host.
+func validPeer(p string) error {
+	host, port, err := net.SplitHostPort(p)
+	if err != nil {
+		host, port = p, ""
+	}
+	if host == "" || strings.ContainsAny(host, " /") {
+		return fmt.Errorf("invalid --peer %q", p)
+	}
+	if port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n <= 0 || n > 65535 {
+			return fmt.Errorf("invalid --peer %q: bad port", p)
+		}
 	}
 	return nil
 }

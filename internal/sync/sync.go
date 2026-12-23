@@ -171,30 +171,56 @@ func splitEntries(entries []registry.Entry) [][]registry.Entry {
 // RequestSnapshot asks all peers on the link for their aggregated registry and
 // merges the replies. It does not require a local daemon.
 func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.Duration) ([]registry.Entry, error) {
-	tr, err := NewTransport(iface, group, port)
-	if err != nil {
-		return nil, err
-	}
-	defer tr.Close()
+	return RequestSnapshotWithPeers(iface, group, port, nil, timeout)
+}
 
+// RequestSnapshotWithPeers is RequestSnapshot plus a unicast request to each
+// peer ("host" or "host:port", default port = port), for nodes on other
+// subnets. With a nil iface only the peers are asked.
+func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peers []string, timeout time.Duration) ([]registry.Entry, error) {
 	replyConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
 		return nil, err
 	}
 	defer replyConn.Close()
-	replyAddr := localReplyAddr(iface, replyConn.LocalAddr().(*net.UDPAddr).Port)
-	req := Message{Type: TypeSnapshotRequest, ReplyAddr: replyAddr}
-	if err := tr.SendMulticast(req); err != nil {
-		return nil, fmt.Errorf("send snapshot request: %w", err)
+
+	var linkErr error
+	if iface != nil {
+		linkErr = sendLinkRequest(iface, group, port, replyConn)
+		if linkErr != nil && len(peers) == 0 {
+			return nil, linkErr
+		}
+	}
+	pending := map[string]bool{}
+	var peerErrs []string
+	for _, p := range peers {
+		addr, err := PeerAddr(p, port)
+		if err != nil {
+			peerErrs = append(peerErrs, fmt.Sprintf("%s: %v", p, err))
+			continue
+		}
+		pkt, err := snapshotRequestTo(replyConn, addr)
+		if err == nil {
+			_, err = replyConn.WriteToUDP(pkt, addr)
+		}
+		if err != nil {
+			peerErrs = append(peerErrs, fmt.Sprintf("%s: %v", p, err))
+			continue
+		}
+		pending[addr.IP.String()] = true
+	}
+	if len(pending) == 0 && (iface == nil || linkErr != nil) {
+		return nil, fmt.Errorf("snapshot request failed: link: %v; peers: %v", linkErr, peerErrs)
 	}
 
 	merged := map[string]registry.Entry{}
+	claims := map[string]map[string]registry.Claim{}
 	progress := map[string]*chunkProgress{}
 	deadline := time.Now().Add(timeout)
 	buf := make([]byte, 9000)
 	for {
 		replyConn.SetReadDeadline(deadline)
-		n, _, err := replyConn.ReadFromUDP(buf)
+		n, src, err := replyConn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				break
@@ -207,15 +233,26 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 		}
 		now := time.Now()
 		for _, e := range m.Entries {
+			addClaims(claims, e, now)
 			cur, ok := merged[e.Hostname]
-			if !ok || e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin) {
+			var newer bool
+			switch {
+			case !ok:
+				newer = true
+			case cur.Origin == e.Origin:
+				newer = registry.SameOriginNewer(e, cur)
+			default:
+				newer = e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin)
+			}
+			if newer {
 				e.ExpiresAt = now.Add(90 * time.Second)
 				merged[e.Hostname] = e
 			}
 		}
 		// Any responder holds the aggregated registry, so once one has
-		// delivered all of its chunks only wait a short grace window for
-		// other responders instead of blocking for the full timeout.
+		// delivered all of its chunks (and every asked peer has answered)
+		// only wait a short grace window for other responders instead of
+		// blocking for the full timeout.
 		if pr := progress[m.Origin]; m.Chunks > 0 {
 			if pr == nil || pr.chunks != m.Chunks {
 				pr = &chunkProgress{chunks: m.Chunks, got: map[int]bool{}}
@@ -223,18 +260,68 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 			}
 			pr.got[m.Chunk] = true
 			if len(pr.got) >= pr.chunks {
-				if t := now.Add(200 * time.Millisecond); t.Before(deadline) {
-					deadline = t
+				delete(pending, src.IP.String())
+				if len(pending) == 0 {
+					if t := now.Add(200 * time.Millisecond); t.Before(deadline) {
+						deadline = t
+					}
 				}
 			}
 		}
 	}
 	out := make([]registry.Entry, 0, len(merged))
 	for _, e := range merged {
-		out = append(out, e)
+		out = append(out, withClaims(e, claims[e.Hostname]))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
 	return out, nil
+}
+
+// addClaims records the origins that claim e's hostname, including the claims
+// a responder already reported in its own conflict annotation.
+func addClaims(claims map[string]map[string]registry.Claim, e registry.Entry, now time.Time) {
+	byOrigin := claims[e.Hostname]
+	if byOrigin == nil {
+		byOrigin = map[string]registry.Claim{}
+		claims[e.Hostname] = byOrigin
+	}
+	if _, ok := byOrigin[e.Origin]; !ok {
+		byOrigin[e.Origin] = registry.Claim{Origin: e.Origin, IPs: e.IPs, Seq: e.Seq, SeenAt: now}
+	}
+	if e.Conflict != nil {
+		for _, cl := range e.Conflict.Claims {
+			if _, ok := byOrigin[cl.Origin]; !ok {
+				byOrigin[cl.Origin] = cl
+			}
+		}
+	}
+}
+
+// withClaims marks e as a duplicate when responders disagree on its owner.
+func withClaims(e registry.Entry, byOrigin map[string]registry.Claim) registry.Entry {
+	if len(byOrigin) < 2 {
+		return e
+	}
+	c := &registry.Conflict{Reason: registry.ConflictDuplicate}
+	for _, cl := range byOrigin {
+		c.Claims = append(c.Claims, cl)
+	}
+	sort.Slice(c.Claims, func(i, j int) bool { return c.Claims[i].Origin < c.Claims[j].Origin })
+	e.Conflict = c
+	return e
+}
+
+func sendLinkRequest(iface *net.Interface, group string, port int, replyConn *net.UDPConn) error {
+	tr, err := NewTransport(iface, group, port)
+	if err != nil {
+		return err
+	}
+	defer tr.Close()
+	replyAddr := localReplyAddr(iface, replyConn.LocalAddr().(*net.UDPAddr).Port)
+	if err := tr.SendMulticast(Message{Type: TypeSnapshotRequest, ReplyAddr: replyAddr}); err != nil {
+		return fmt.Errorf("send snapshot request: %w", err)
+	}
+	return nil
 }
 
 func localReplyAddr(iface *net.Interface, port int) string {
