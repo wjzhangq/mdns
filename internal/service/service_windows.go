@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 const taskName = "mdnsd"
@@ -22,17 +23,43 @@ func LogFile() string {
 	return filepath.Join(dir, "mdnsd", "mdnsd.log")
 }
 
+// logPathFile records the log path chosen at install, so `service logs`
+// follows a custom --log-file.
+func logPathFile() string {
+	return filepath.Join(filepath.Dir(LogFile()), "log-path")
+}
+
+func installedLogFile() string {
+	if b, err := os.ReadFile(logPathFile()); err == nil {
+		if p := strings.TrimSpace(string(b)); p != "" {
+			return p
+		}
+	}
+	return LogFile()
+}
+
 // Install registers a boot-time scheduled task running mdnsd as SYSTEM.
 // (Requires an elevated shell; avoids an external SCM dependency.)
 func Install(exe string, args []string) (string, error) {
-	if !hasFlag(args, "log-file") {
-		args = append(append([]string(nil), args...), "--log-file", LogFile())
+	logFile, ok := flagValue(args, "log-file")
+	if !ok || logFile == "" {
+		logFile = LogFile()
+		args = append(append([]string(nil), args...), "--log-file", logFile)
+	}
+	if abs, err := filepath.Abs(logFile); err == nil {
+		logFile = abs
 	}
 	tr := winCommandLine(append([]string{exe}, args...))
 	if len(tr) > 261 {
 		return "", fmt.Errorf("schtasks /TR exceeds 261 characters; shorten the arguments or install the task manually")
 	}
 	if err := os.MkdirAll(filepath.Dir(LogFile()), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(logPathFile(), []byte(logFile+"\n"), 0o644); err != nil {
 		return "", err
 	}
 	out, err := exec.Command("schtasks", "/Create", "/TN", taskName,
@@ -64,7 +91,7 @@ func Restart() error {
 
 // Logs prints the task's log file; follow streams until stop is closed.
 func Logs(w io.Writer, lines int, follow bool, stop <-chan struct{}) error {
-	return TailFile(w, LogFile(), lines, follow, stop)
+	return TailFile(w, installedLogFile(), lines, follow, stop)
 }
 
 // Uninstall removes the scheduled task.

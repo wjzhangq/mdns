@@ -45,6 +45,7 @@ func TestTickRefreshesNewChangedAndRenewedHosts(t *testing.T) {
 	if !reflect.DeepEqual(rec.sent[0], []string{"dev-a.local", "dev-b.local"}) {
 		t.Fatalf("sent = %v", rec.sent)
 	}
+	r.Wait()
 	if len(rec.lookups) != 2 {
 		t.Fatalf("lookups = %v", rec.lookups)
 	}
@@ -58,6 +59,40 @@ func TestTickRefreshesNewChangedAndRenewedHosts(t *testing.T) {
 	}
 	if got := r.Tick(now.Add(61 * time.Second)); !reflect.DeepEqual(got, []string{"dev-a"}) {
 		t.Fatalf("renew tick = %v", got)
+	}
+}
+
+func TestSlowLookupsDoNotDelayTicks(t *testing.T) {
+	reg := registry.New(time.Hour)
+	now := time.Now()
+	reg.Apply(registry.Entry{Origin: "a", Hostname: "slow", Seq: 1}, now)
+	release := make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	rec := &recorder{}
+	r := New(Config{Registry: reg, Send: rec.send, Renew: time.Second, Lookup: func(ctx context.Context, _ string) ([]net.IP, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil
+	}})
+	start := time.Now()
+	r.Tick(now)
+	r.Tick(now.Add(2 * time.Second)) // renewal while the first lookup hangs
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Fatalf("ticks blocked on lookups for %v", d)
+	}
+	if len(rec.sent) != 2 {
+		t.Fatalf("multicast refresh skipped: %v", rec.sent)
+	}
+	close(release)
+	r.Wait()
+	if calls != 1 {
+		t.Fatalf("duplicate lookup for an in-flight host: %d calls", calls)
 	}
 }
 

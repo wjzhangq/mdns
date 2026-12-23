@@ -191,12 +191,13 @@ func cmdList(opt client.Options, f cliFlags) {
 	}
 	printTable(os.Stdout, rows, false)
 	if !f.noVerify {
-		fmt.Println("IP marks: * reachable from this host, ? not verified (no open port); unmarked = dial failed")
+		fmt.Println("IP marks: * reachable from this host, ? not verified (no open port or check timed out); unmarked = dial failed")
 	}
 }
 
 // viewEntries checks reachability unless --no-verify is set. With --open,
-// only hosts this machine can actually reach are kept.
+// hosts whose every IP was dialed and failed are dropped; hosts the check
+// could not finish on are kept.
 func viewEntries(entries []registry.Entry, f cliFlags) []client.ListEntry {
 	if f.noVerify {
 		return client.Wrap(entries)
@@ -207,7 +208,7 @@ func viewEntries(entries []registry.Entry, f cliFlags) []client.ListEntry {
 	}
 	kept := rows[:0]
 	for _, r := range rows {
-		if r.Reachable() {
+		if !r.Unreachable() {
 			kept = append(kept, r)
 		}
 	}

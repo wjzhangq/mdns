@@ -147,19 +147,18 @@ func (s *monitorState) apply(e registry.Entry, now time.Time) *MonitorEvent {
 		s.entries[e.Hostname] = &trackedEntry{entry: e, seenAt: now}
 		return &MonitorEvent{At: now, Kind: ChangeAdded, Entry: e.Clone()}
 	}
-	restarted := cur.entry.Origin == e.Origin && !e.StartedAt.IsZero() &&
-		!cur.entry.StartedAt.IsZero() && e.StartedAt.After(cur.entry.StartedAt)
-	if cur.entry.Origin == e.Origin && !restarted {
-		if e.Seq < cur.entry.Seq {
+	if cur.entry.Origin == e.Origin {
+		run := registry.CompareRuns(e, cur.entry)
+		if run < 0 || (run == 0 && e.Seq < cur.entry.Seq) {
 			return nil
 		}
-		if e.Seq == cur.entry.Seq {
+		if run == 0 && e.Seq == cur.entry.Seq {
 			cur.seenAt = now
 			if ContentEqual(cur.entry, e) {
 				return nil
 			}
 		}
-	} else if cur.entry.Origin != e.Origin {
+	} else {
 		if e.Seq < cur.entry.Seq || (e.Seq == cur.entry.Seq && e.Origin < cur.entry.Origin) {
 			return nil
 		}

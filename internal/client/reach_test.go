@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/wjzhangq/mdns/internal/registry"
 )
@@ -51,5 +52,31 @@ func TestCheckReachabilityOrdersAndClassifies(t *testing.T) {
 	}
 	if entries[0].IPs[0].String() != "10.8.0.5" {
 		t.Fatal("input entries must not be reordered in place")
+	}
+}
+
+func TestReachabilityBudgetExpiryIsNotFailure(t *testing.T) {
+	opt := ReachOptions{
+		LocalNets: []*net.IPNet{},
+		Budget:    50 * time.Millisecond,
+		Workers:   1,
+		Dial: func(ctx context.Context, _ string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	e := registry.Entry{
+		Hostname: "slow",
+		IPs:      []net.IP{net.ParseIP("10.8.0.5"), net.ParseIP("10.8.0.6")},
+		Services: []registry.Service{{Port: 8080, State: "open"}},
+	}
+	got := CheckReachability([]registry.Entry{e}, opt)[0]
+	if got.Unreachable() {
+		t.Fatalf("budget expiry reported as unreachable: %+v", got.Reachability)
+	}
+	for _, r := range got.Reachability {
+		if r.State != ReachNotVerified {
+			t.Fatalf("expected unverified, got %+v", got.Reachability)
+		}
 	}
 }

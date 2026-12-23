@@ -235,8 +235,16 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		for _, e := range m.Entries {
 			addClaims(claims, e, now)
 			cur, ok := merged[e.Hostname]
-			restarted := ok && cur.Origin == e.Origin && !cur.StartedAt.IsZero() && e.StartedAt.After(cur.StartedAt)
-			if !ok || restarted || e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin) {
+			var newer bool
+			switch {
+			case !ok:
+				newer = true
+			case cur.Origin == e.Origin:
+				newer = registry.SameOriginNewer(e, cur)
+			default:
+				newer = e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin)
+			}
+			if newer {
 				e.ExpiresAt = now.Add(90 * time.Second)
 				merged[e.Hostname] = e
 			}

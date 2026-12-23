@@ -52,18 +52,21 @@ func winArg(s string) string {
 	return b.String()
 }
 
-// hasFlag reports whether args contain --name or --name=value.
-func hasFlag(args []string, name string) bool {
-	for _, a := range args {
+// flagValue returns the value of --name value or --name=value (last wins).
+func flagValue(args []string, name string) (string, bool) {
+	val, found := "", false
+	for i, a := range args {
 		k := strings.TrimLeft(a, "-")
 		if k == a {
 			continue
 		}
-		if k == name || strings.HasPrefix(k, name+"=") {
-			return true
+		if k == name && i+1 < len(args) {
+			val, found = args[i+1], true
+		} else if strings.HasPrefix(k, name+"=") {
+			val, found = strings.TrimPrefix(k, name+"="), true
 		}
 	}
-	return false
+	return val, found
 }
 
 // winCommandLine builds a command line string from argv, quoting every arg.

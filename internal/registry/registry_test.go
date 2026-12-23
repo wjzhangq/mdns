@@ -166,6 +166,9 @@ func TestRestartedOriginReplacesStaleEntry(t *testing.T) {
 	if !r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 1, StartedAt: now}, now) {
 		t.Fatal("a restarted daemon must replace its stale entry")
 	}
+	if r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 41, StartedAt: now.Add(-time.Hour)}, now) {
+		t.Fatal("a delayed message from the earlier run must not win on seq")
+	}
 	if got := r.List()[0]; got.Seq != 1 || got.Conflict != nil {
 		t.Fatalf("got %+v", got)
 	}
@@ -173,6 +176,21 @@ func TestRestartedOriginReplacesStaleEntry(t *testing.T) {
 	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 2 + SeqJumpThreshold, StartedAt: now}, now)
 	if c := r.List()[0].Conflict; c == nil || c.Reason != ConflictSeqJump {
 		t.Fatalf("expected seq-jump, got %+v", c)
+	}
+}
+
+func TestLocalClaimStaysLiveWhileRefreshed(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now().Add(-90 * time.Second) // Find judges claims against the real clock
+	r.SetLocal(Entry{Origin: "self", Hostname: "dev"}, now)
+	remote := Entry{Origin: "other", Hostname: "dev", Seq: 1}
+	r.Apply(remote, now)
+	for _, d := range []time.Duration{40 * time.Second, 80 * time.Second} {
+		r.Refresh("self", now.Add(d))
+		r.Apply(remote, now.Add(d))
+	}
+	if c := r.Find("dev")[0].Conflict; c == nil || c.Reason != ConflictDuplicate {
+		t.Fatalf("duplicate claim lost while both claimants are live: %+v", c)
 	}
 }
 

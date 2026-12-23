@@ -50,8 +50,9 @@ platform-specific code lives.
   - `list` checks which published IPs this host can reach: up to 2 open
     service ports per IP are dialed (300ms per dial, 2s total, 32 workers);
     IPs are reordered reachable-first and marked `*` (reachable) / `?` (no open
-    port to dial). `--open` additionally requires a reachable IP;
-    `--no-verify` skips the check.
+    port to dial, or not finished within the budget). `--open` additionally
+    drops hosts whose every IP was dialed and failed; `--no-verify` skips the
+    check.
   - `--peer host[:port]` also sends unicast snapshot requests to sync nodes on
     other subnets (see "Cross-subnet").
 

@@ -107,10 +107,10 @@ mdns-cli doctor
 **多 IP 可达性**：一台主机可能发布多个地址（有线 + Wi-Fi、多网卡），`list` 默认从本机对每个 IP 拨该主机最多 2 个 `open` 端口（单次 300ms，总预算 2s，并发 32），可达的 IP 排在前面：
 
 - `*`：本机可连通；
-- `?`：未验证（该主机没有 `open` 端口可拨）；
+- `?`：未验证（该主机没有 `open` 端口可拨，或 2s 预算内没拨完）；
 - 无标记：拨号失败，本机走不通这个地址。
 
-`--open` 同时要求本机至少有一个可达 IP；`--no-verify` 跳过检查，按发布顺序显示。`--json` 中每个条目带 `reachable_ips` 与 `reachability`（`reachable` / `unreachable` / `same-subnet` / `unverified`）。
+`--open` 同时排除所有 IP 都拨号失败的主机（未验证的保留）；`--no-verify` 跳过检查，按发布顺序显示。`--json` 中每个条目带 `reachable_ips` 与 `reachability`（`reachable` / `unreachable` / `same-subnet` / `unverified`）。
 
 **主机名冲突只做标记**：两个节点（不同 origin）在 TTL 内声明同一主机名，或同一 origin 的 `seq` 突增超过 1000 时，条目被标记 `duplicate-hostname` / `seq-jump`。合并规则不变（仍是高 `seq` 胜出），`mdns-cli query` 列出每个声明者的 origin、IP、seq，`doctor` 汇总冲突，`mdnsd` 日志记录一次（本节点自己的声明标注 `(self)`）。
 

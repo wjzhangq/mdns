@@ -21,16 +21,18 @@ func TestSystemdArg(t *testing.T) {
 	}
 }
 
-func TestHasFlag(t *testing.T) {
-	args := []string{"serve", "--log-file", "x", "--name=log-file"}
-	if !hasFlag(args, "log-file") {
-		t.Fatal("--log-file should be found")
+func TestFlagValue(t *testing.T) {
+	if v, ok := flagValue([]string{"serve", "--log-file", `D:\logs\m.log`, "--name=log-file"}, "log-file"); !ok || v != `D:\logs\m.log` {
+		t.Fatalf("--log-file value = %q %v", v, ok)
 	}
-	if !hasFlag([]string{"--log-file=x"}, "log-file") {
-		t.Fatal("--log-file=x should be found")
+	if v, ok := flagValue([]string{"--log-file=x"}, "log-file"); !ok || v != "x" {
+		t.Fatalf("--log-file=x = %q %v", v, ok)
 	}
-	if hasFlag([]string{"serve", "log-file", "--name", "x"}, "log-file") {
+	if _, ok := flagValue([]string{"serve", "log-file", "--name", "x"}, "log-file"); ok {
 		t.Fatal("positional value must not count as a flag")
+	}
+	if _, ok := flagValue([]string{"serve", "--log-file"}, "log-file"); ok {
+		t.Fatal("a flag without a value must not count")
 	}
 }
 

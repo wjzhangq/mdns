@@ -703,8 +703,8 @@ func describeStatus(info status.Info) string {
 	return s + ")"
 }
 
-// maxLogSize triggers a single-step rotation (<file>.1) when the log is
-// opened, so an unattended service cannot fill the disk.
+// maxLogSize triggers a single-step rotation (<file>.1), so an unattended
+// service cannot fill the disk.
 const maxLogSize = 10 << 20
 
 var logOut io.Writer = os.Stderr
@@ -717,10 +717,7 @@ func openLog(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if fi, err := os.Stat(path); err == nil && fi.Size() > maxLogSize {
-		_ = os.Rename(path, path+".1")
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := openRotating(path, maxLogSize)
 	if err != nil {
 		return err
 	}

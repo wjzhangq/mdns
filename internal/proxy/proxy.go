@@ -40,6 +40,7 @@ type Config struct {
 
 type proxied struct {
 	ips        string
+	txt        string
 	responders []*mdns.Responder
 }
 
@@ -90,21 +91,23 @@ func (p *Publisher) Sync() {
 	keep := map[string]bool{}
 	for _, e := range want {
 		keep[e.Hostname] = true
-		key := ipsKey(e.IPs)
 		txt := p.txt(e)
+		ips, txtKey := ipsKey(e.IPs), strings.Join(txt, "\x00")
 		cur, ok := p.active[e.Hostname]
 		switch {
 		case !ok:
 			if rs := p.start(e, txt); len(rs) > 0 {
-				p.active[e.Hostname] = &proxied{ips: key, responders: rs}
-				p.cfg.Logf("proxy: publishing %s.local -> %s", e.Hostname, key)
+				p.active[e.Hostname] = &proxied{ips: ips, txt: txtKey, responders: rs}
+				p.cfg.Logf("proxy: publishing %s.local -> %s", e.Hostname, ips)
 			}
-		case cur.ips != key:
+		case cur.ips != ips || cur.txt != txtKey:
 			for _, r := range cur.responders {
 				r.UpdateIPs(e.IPs, txt)
 			}
-			cur.ips = key
-			p.cfg.Logf("proxy: %s.local now -> %s", e.Hostname, key)
+			if cur.ips != ips {
+				p.cfg.Logf("proxy: %s.local now -> %s", e.Hostname, ips)
+			}
+			cur.ips, cur.txt = ips, txtKey
 		}
 	}
 	for host, cur := range p.active {

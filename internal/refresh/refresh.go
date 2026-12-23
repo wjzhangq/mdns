@@ -22,7 +22,11 @@ const (
 	DefaultMaxPerTick = 32
 	defaultTick       = time.Second
 	lookupTimeout     = 2 * time.Second
-	lookupWorkers     = 4
+	// maxLookups bounds concurrent OS lookups across ticks. Lookups run in the
+	// background so a slow resolver never delays the multicast refresh, which
+	// is what keeps system caches warm; when the pool is full a lookup is
+	// skipped for that round.
+	maxLookups = 8
 )
 
 // Config wires a Refresher to the registry and the network.
@@ -45,9 +49,12 @@ type hostState struct {
 
 // Refresher tracks which hosts were refreshed and when.
 type Refresher struct {
-	cfg   Config
-	mu    sync.Mutex
-	known map[string]hostState
+	cfg      Config
+	mu       sync.Mutex
+	known    map[string]hostState
+	inflight map[string]bool
+	lookups  chan struct{}
+	wg       sync.WaitGroup
 }
 
 func New(cfg Config) *Refresher {
@@ -70,7 +77,7 @@ func New(cfg Config) *Refresher {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &Refresher{cfg: cfg, known: map[string]hostState{}}
+	return &Refresher{cfg: cfg, known: map[string]hostState{}, inflight: map[string]bool{}, lookups: make(chan struct{}, maxLookups)}
 }
 
 // Due returns the hostnames that need a refresh at now: hosts never refreshed
@@ -136,22 +143,38 @@ func (r *Refresher) Tick(now time.Time) []string {
 	return hosts
 }
 
-// lookupAll triggers OS resolver lookups so resolvers that only cache what
-// they asked for themselves (e.g. systemd-resolved) also hold the records.
-// Results for new or changed hosts are logged.
+// lookupAll starts background OS resolver lookups so resolvers that only
+// cache what they asked for themselves (e.g. systemd-resolved) also hold the
+// records. It never blocks; results for new or changed hosts are logged.
 func (r *Refresher) lookupAll(fqdns []string, logged map[string]bool) {
-	sem := make(chan struct{}, lookupWorkers)
-	var wg sync.WaitGroup
 	for _, fqdn := range fqdns {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(fqdn string) {
-			defer wg.Done()
-			defer func() { <-sem }()
+		r.mu.Lock()
+		busy := r.inflight[fqdn]
+		r.mu.Unlock()
+		if busy {
+			continue
+		}
+		select {
+		case r.lookups <- struct{}{}:
+		default:
+			continue
+		}
+		r.mu.Lock()
+		r.inflight[fqdn] = true
+		r.mu.Unlock()
+		r.wg.Add(1)
+		go func(fqdn string, log bool) {
+			defer r.wg.Done()
+			defer func() {
+				r.mu.Lock()
+				delete(r.inflight, fqdn)
+				r.mu.Unlock()
+				<-r.lookups
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
 			defer cancel()
 			ips, err := r.cfg.Lookup(ctx, fqdn)
-			if !logged[strings.TrimSuffix(fqdn, ".local")] {
+			if !log {
 				return
 			}
 			if err != nil {
@@ -159,10 +182,12 @@ func (r *Refresher) lookupAll(fqdns []string, logged map[string]bool) {
 				return
 			}
 			r.cfg.Logf("refresh: %s -> %v", fqdn, ips)
-		}(fqdn)
+		}(fqdn, logged[strings.TrimSuffix(fqdn, ".local")])
 	}
-	wg.Wait()
 }
+
+// Wait blocks until background lookups have finished.
+func (r *Refresher) Wait() { r.wg.Wait() }
 
 // Run calls Tick every second until stop is closed.
 func (r *Refresher) Run(stop <-chan struct{}) {
@@ -172,6 +197,7 @@ func (r *Refresher) Run(stop <-chan struct{}) {
 	for {
 		select {
 		case <-stop:
+			r.Wait()
 			return
 		case now := <-t.C:
 			r.Tick(now)

@@ -115,6 +115,7 @@ func (r *Registry) SetLocal(e Entry, now time.Time) Entry {
 	e.ExpiresAt = now.Add(r.ttl)
 	e.heardAt = now
 	r.entries[e.Hostname] = e.Clone()
+	r.recordClaimLocked(e, now)
 	cb := r.onLocal
 	r.mu.Unlock()
 	if cb != nil {
@@ -138,13 +139,13 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	r.mu.Lock()
 	cur, ok := r.entries[e.Hostname]
 	r.recordClaimLocked(e, now)
-	restarted := ok && cur.Origin == e.Origin && restartedAfter(e, cur)
-	if ok && cur.Origin == e.Origin && !restarted && e.Seq > cur.Seq+SeqJumpThreshold {
+	sameOrigin := ok && cur.Origin == e.Origin
+	if sameOrigin && CompareRuns(e, cur) == 0 && e.Seq > cur.Seq+SeqJumpThreshold {
 		r.seqJumps[e.Hostname] = now
 	}
 	accepted := true
-	if ok && cur.Origin == e.Origin {
-		accepted = e.Seq > cur.Seq || restarted
+	if sameOrigin {
+		accepted = SameOriginNewer(e, cur)
 	} else if ok {
 		accepted = !(e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin))
 	}
@@ -161,10 +162,25 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	return accepted
 }
 
-// restartedAfter reports whether e comes from a later run of the same daemon;
-// its seq restarts from 1, so seq alone would reject it until cur expired.
-func restartedAfter(e, cur Entry) bool {
-	return !e.StartedAt.IsZero() && !cur.StartedAt.IsZero() && e.StartedAt.After(cur.StartedAt)
+// CompareRuns orders two entries of the same origin by daemon run: 1 when e
+// is from a later run, -1 when from an earlier one, 0 when the same run or
+// unknown. A new run restarts seq, so seq is only comparable within one run.
+func CompareRuns(e, cur Entry) int {
+	if e.StartedAt.IsZero() || cur.StartedAt.IsZero() || e.StartedAt.Equal(cur.StartedAt) {
+		return 0
+	}
+	if e.StartedAt.After(cur.StartedAt) {
+		return 1
+	}
+	return -1
+}
+
+// SameOriginNewer reports whether e supersedes cur, both from one origin.
+func SameOriginNewer(e, cur Entry) bool {
+	if c := CompareRuns(e, cur); c != 0 {
+		return c > 0
+	}
+	return e.Seq > cur.Seq
 }
 
 // Touch extends the TTL of the stored entry when e repeats it (same origin and
@@ -216,6 +232,7 @@ func (r *Registry) Refresh(origin string, now time.Time) bool {
 		e.ExpiresAt = now.Add(r.ttl)
 		e.heardAt = now
 		r.entries[k] = e
+		r.recordClaimLocked(e, now)
 		refreshed = true
 	}
 	return refreshed

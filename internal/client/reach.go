@@ -38,6 +38,19 @@ type ListEntry struct {
 // Reachable reports whether at least one IP was dialed successfully.
 func (l ListEntry) Reachable() bool { return len(l.ReachableIPs) > 0 }
 
+// Unreachable reports whether every IP was dialed and every dial failed.
+func (l ListEntry) Unreachable() bool {
+	if len(l.Reachability) == 0 {
+		return false
+	}
+	for _, r := range l.Reachability {
+		if r.State != ReachFailed {
+			return false
+		}
+	}
+	return true
+}
+
 // ReachOptions bounds the reachability check.
 type ReachOptions struct {
 	DialTimeout time.Duration // per dial; default 300ms
@@ -92,12 +105,12 @@ func CheckReachability(entries []registry.Entry, opt ReachOptions) []ListEntry {
 		out[i] = ListEntry{Entry: e, Reachability: make([]IPReach, len(e.IPs))}
 		ports := openPorts(e, maxDialPorts)
 		for j, ip := range e.IPs {
-			out[i].Reachability[j] = IPReach{IP: ip}
+			undialed := ReachNotVerified
+			if inNets(ip, opt.LocalNets) {
+				undialed = ReachSameSubnet
+			}
+			out[i].Reachability[j] = IPReach{IP: ip, State: undialed}
 			if len(ports) == 0 {
-				out[i].Reachability[j].State = ReachNotVerified
-				if inNets(ip, opt.LocalNets) {
-					out[i].Reachability[j].State = ReachSameSubnet
-				}
 				continue
 			}
 			wg.Add(1)
@@ -106,16 +119,18 @@ func CheckReachability(entries []registry.Entry, opt ReachOptions) []ListEntry {
 				select {
 				case sem <- struct{}{}:
 				case <-ctx.Done():
-					r.State = ReachFailed
 					return
 				}
 				defer func() { <-sem }()
-				r.State = ReachFailed
 				for _, p := range ports {
 					if opt.Dial(ctx, net.JoinHostPort(ip.String(), strconv.Itoa(int(p)))) == nil {
 						r.State = ReachOK
 						return
 					}
+				}
+				// A dial cut short by the shared budget proves nothing.
+				if ctx.Err() == nil {
+					r.State = ReachFailed
 				}
 			}(&out[i].Reachability[j], ip)
 		}
