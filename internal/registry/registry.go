@@ -122,6 +122,21 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	return true
 }
 
+// Touch extends the TTL of the stored entry when e repeats it (same origin and
+// seq), so periodic re-announcements keep remote entries alive. It reports
+// whether an entry was refreshed.
+func (r *Registry) Touch(e Entry, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, ok := r.entries[e.Hostname]
+	if !ok || cur.Origin != e.Origin || cur.Seq != e.Seq {
+		return false
+	}
+	cur.ExpiresAt = now.Add(r.ttl)
+	r.entries[e.Hostname] = cur
+	return true
+}
+
 // Refresh extends the TTL of all entries owned by origin without changing
 // their contents. It reports whether any entry was refreshed.
 func (r *Registry) Refresh(origin string, now time.Time) bool {

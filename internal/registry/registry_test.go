@@ -86,6 +86,26 @@ func TestRefreshExtendsTTL(t *testing.T) {
 	}
 }
 
+func TestTouchRefreshesRepeatedEntry(t *testing.T) {
+	r := New(10 * time.Second)
+	now := time.Now()
+	e := Entry{Origin: "o1", Hostname: "a", Seq: 3}
+	r.Apply(e, now)
+	if r.Touch(Entry{Origin: "o1", Hostname: "a", Seq: 2}, now.Add(8*time.Second)) {
+		t.Fatal("older seq must not refresh")
+	}
+	if r.Touch(Entry{Origin: "o2", Hostname: "a", Seq: 3}, now.Add(8*time.Second)) {
+		t.Fatal("other origin must not refresh")
+	}
+	if !r.Touch(e, now.Add(8*time.Second)) {
+		t.Fatal("repeated entry should refresh")
+	}
+	r.Expire(now.Add(15 * time.Second))
+	if len(r.List()) != 1 {
+		t.Fatal("touched entry expired early")
+	}
+}
+
 func TestServicesCloneAndPreserve(t *testing.T) {
 	r := New(time.Minute)
 	now := time.Now()
