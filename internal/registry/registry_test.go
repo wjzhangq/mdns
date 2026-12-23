@@ -106,6 +106,64 @@ func TestTouchRefreshesRepeatedEntry(t *testing.T) {
 	}
 }
 
+func TestDuplicateHostnameIsMarkedNotBlocked(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now()
+	var reported []string
+	r.SetOnConflict(func(host string, c Conflict) { reported = append(reported, host+":"+c.Reason) })
+
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 5, IPs: []net.IP{net.ParseIP("10.0.0.1")}}, now)
+	if r.List()[0].Conflict != nil {
+		t.Fatal("single claim must not be a conflict")
+	}
+	// A lower-seq claimant loses the merge but is still recorded.
+	if r.Apply(Entry{Origin: "o2", Hostname: "dev-01", Seq: 1, IPs: []net.IP{net.ParseIP("10.0.0.9")}}, now) {
+		t.Fatal("merge rule must be unchanged")
+	}
+	got := r.List()[0]
+	if got.Origin != "o1" || got.Conflict == nil || got.Conflict.Reason != ConflictDuplicate || len(got.Conflict.Claims) != 2 {
+		t.Fatalf("expected duplicate conflict on o1 entry, got %+v", got)
+	}
+	r.Apply(Entry{Origin: "o2", Hostname: "dev-01", Seq: 1}, now.Add(time.Second))
+	if len(reported) != 1 || reported[0] != "dev-01:"+ConflictDuplicate {
+		t.Fatalf("callback should fire once, got %v", reported)
+	}
+	if hosts := r.Conflicts(); len(hosts) != 1 || hosts[0] != "dev-01" {
+		t.Fatalf("Conflicts() = %v", hosts)
+	}
+
+	// Once the second claimant stops announcing, the conflict clears.
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 6}, now.Add(2*time.Minute))
+	r.Expire(now.Add(2 * time.Minute))
+	if c := r.List()[0].Conflict; c != nil {
+		t.Fatalf("stale claim should clear conflict, got %+v", c)
+	}
+}
+
+func TestSeqJumpIsMarked(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now()
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 3}, now)
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 4}, now)
+	if r.List()[0].Conflict != nil {
+		t.Fatal("normal increment must not be flagged")
+	}
+	if !r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 4 + SeqJumpThreshold + 1}, now) {
+		t.Fatal("seq jump must still be accepted")
+	}
+	if c := r.List()[0].Conflict; c == nil || c.Reason != ConflictSeqJump {
+		t.Fatalf("expected seq-jump, got %+v", c)
+	}
+}
+
+func TestApplyIgnoresWireConflict(t *testing.T) {
+	r := New(time.Minute)
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 1, Conflict: &Conflict{Reason: ConflictDuplicate}}, time.Now())
+	if c := r.List()[0].Conflict; c != nil {
+		t.Fatalf("conflict from the wire must not be trusted, got %+v", c)
+	}
+}
+
 func TestServicesCloneAndPreserve(t *testing.T) {
 	r := New(time.Minute)
 	now := time.Now()

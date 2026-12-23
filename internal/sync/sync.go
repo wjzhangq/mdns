@@ -189,6 +189,7 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 	}
 
 	merged := map[string]registry.Entry{}
+	claims := map[string]map[string]registry.Claim{}
 	progress := map[string]*chunkProgress{}
 	deadline := time.Now().Add(timeout)
 	buf := make([]byte, 9000)
@@ -207,6 +208,7 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 		}
 		now := time.Now()
 		for _, e := range m.Entries {
+			addClaims(claims, e, now)
 			cur, ok := merged[e.Hostname]
 			if !ok || e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin) {
 				e.ExpiresAt = now.Add(90 * time.Second)
@@ -231,10 +233,44 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 	}
 	out := make([]registry.Entry, 0, len(merged))
 	for _, e := range merged {
-		out = append(out, e)
+		out = append(out, withClaims(e, claims[e.Hostname]))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
 	return out, nil
+}
+
+// addClaims records the origins that claim e's hostname, including the claims
+// a responder already reported in its own conflict annotation.
+func addClaims(claims map[string]map[string]registry.Claim, e registry.Entry, now time.Time) {
+	byOrigin := claims[e.Hostname]
+	if byOrigin == nil {
+		byOrigin = map[string]registry.Claim{}
+		claims[e.Hostname] = byOrigin
+	}
+	if _, ok := byOrigin[e.Origin]; !ok {
+		byOrigin[e.Origin] = registry.Claim{Origin: e.Origin, IPs: e.IPs, Seq: e.Seq, SeenAt: now}
+	}
+	if e.Conflict != nil {
+		for _, cl := range e.Conflict.Claims {
+			if _, ok := byOrigin[cl.Origin]; !ok {
+				byOrigin[cl.Origin] = cl
+			}
+		}
+	}
+}
+
+// withClaims marks e as a duplicate when responders disagree on its owner.
+func withClaims(e registry.Entry, byOrigin map[string]registry.Claim) registry.Entry {
+	if len(byOrigin) < 2 {
+		return e
+	}
+	c := &registry.Conflict{Reason: registry.ConflictDuplicate}
+	for _, cl := range byOrigin {
+		c.Claims = append(c.Claims, cl)
+	}
+	sort.Slice(c.Claims, func(i, j int) bool { return c.Claims[i].Origin < c.Claims[j].Origin })
+	e.Conflict = c
+	return e
 }
 
 func localReplyAddr(iface *net.Interface, port int) string {

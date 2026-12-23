@@ -44,6 +44,9 @@ func main() {
 	}
 	reg := registry.New(ttl)
 	origin := loadOrigin(cfg.StateDir)
+	reg.SetOnConflict(func(host string, c registry.Conflict) {
+		logf("warning: %s", describeConflict(host, c, origin))
+	})
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -68,7 +71,7 @@ func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Regis
 	logf("consumer mode: listening on %d interface(s), not publishing", len(nodes))
 
 	st := startStatus(cfg, func() status.Info {
-		return status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List())}
+		return status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts()}
 	})
 
 	stop := make(chan struct{})
@@ -166,7 +169,7 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 	logf("service mode: %s.local (os=%s, services=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Services), len(ifaces))
 	started := time.Now()
 	st := startStatus(cfg, func() status.Info {
-		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List())}
+		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts()}
 	})
 	if st != nil {
 		defer st.Close()
@@ -479,6 +482,28 @@ func compactServices(list []registry.Service) string {
 		parts = append(parts, fmt.Sprintf("%d:%s:%s", p.Port, strings.Join(p.Types, "+"), state))
 	}
 	return strings.Join(parts, ",")
+}
+
+func describeConflict(host string, c registry.Conflict, self string) string {
+	parts := make([]string, 0, len(c.Claims))
+	ownName := false
+	for _, cl := range c.Claims {
+		ips := make([]string, 0, len(cl.IPs))
+		for _, ip := range cl.IPs {
+			ips = append(ips, ip.String())
+		}
+		label := cl.Origin
+		if cl.Origin == self {
+			label += "(self)"
+			ownName = true
+		}
+		parts = append(parts, fmt.Sprintf("%s seq=%d ips=[%s]", label, cl.Seq, strings.Join(ips, ",")))
+	}
+	msg := fmt.Sprintf("hostname conflict on %s.local (%s): %s", host, c.Reason, strings.Join(parts, "; "))
+	if ownName {
+		msg += " -- another node is announcing this host's name"
+	}
+	return msg
 }
 
 func osHostname() string {

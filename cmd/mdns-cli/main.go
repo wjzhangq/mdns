@@ -189,11 +189,11 @@ func printTable(w io.Writer, entries []registry.Entry, withUpdated bool) {
 	for _, e := range entries {
 		if len(e.Services) == 0 {
 			if withUpdated {
-				fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t-\t%s\t%s\n",
-					e.Hostname, dash(e.Domain), joinIPs(e.IPs), formatTime(e.UpdatedAt))
+				fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t%s\t%s\t%s\n",
+					e.Hostname, dash(e.Domain), stateLabel(e, ""), joinIPs(e.IPs), formatTime(e.UpdatedAt))
 			} else {
-				fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t-\t%s\n",
-					e.Hostname, dash(e.Domain), joinIPs(e.IPs))
+				fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t%s\t%s\n",
+					e.Hostname, dash(e.Domain), stateLabel(e, ""), joinIPs(e.IPs))
 			}
 			continue
 		}
@@ -205,15 +205,28 @@ func printTable(w io.Writer, entries []registry.Entry, withUpdated bool) {
 			for _, t := range types {
 				if withUpdated {
 					fmt.Fprintf(tw, "%s.local\t%s\t%d\t%s\t%s\t%s\t%s\n",
-						e.Hostname, dash(e.Domain), svc.Port, dash(t), svc.State, joinIPs(e.IPs), formatTime(e.UpdatedAt))
+						e.Hostname, dash(e.Domain), svc.Port, dash(t), stateLabel(e, svc.State), joinIPs(e.IPs), formatTime(e.UpdatedAt))
 				} else {
 					fmt.Fprintf(tw, "%s.local\t%s\t%d\t%s\t%s\t%s\n",
-						e.Hostname, dash(e.Domain), svc.Port, dash(t), svc.State, joinIPs(e.IPs))
+						e.Hostname, dash(e.Domain), svc.Port, dash(t), stateLabel(e, svc.State), joinIPs(e.IPs))
 				}
 			}
 		}
 	}
 	tw.Flush()
+}
+
+// stateLabel appends a CONFLICT marker to a port state (or "-") when the
+// hostname is contested.
+func stateLabel(e registry.Entry, state string) string {
+	state = dash(state)
+	if e.Conflict == nil {
+		return state
+	}
+	if state == "-" {
+		return "CONFLICT"
+	}
+	return state + " CONFLICT"
 }
 
 func cmdMonitor(opt client.Options, f cliFlags) {
@@ -342,6 +355,12 @@ func printEntry(opt client.Options, e registry.Entry, f cliFlags, refresh *clien
 	fmt.Printf("IPs:             %s\n", joinIPs(e.IPs))
 	fmt.Printf("Origin:          %s\n", e.Origin)
 	fmt.Printf("Updated:         %s\n", formatTime(e.UpdatedAt))
+	if e.Conflict != nil {
+		fmt.Printf("Conflict:        %s (marked only; the entry above is the current merge winner)\n", e.Conflict.Reason)
+		for _, cl := range e.Conflict.Claims {
+			fmt.Printf("  - origin %-18s seq %-6d ips %-30s seen %s\n", cl.Origin, cl.Seq, joinIPs(cl.IPs), formatTime(cl.SeenAt))
+		}
+	}
 
 	if refresh != nil {
 		fmt.Printf("DNS refresh:     %s\n", refreshStatus(opt, refresh))
@@ -431,11 +450,21 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 		return
 	}
 	fmt.Printf("Registry snapshot: %d node(s)\n", len(entries))
+	var conflicted []string
 	for _, e := range entries {
 		fqdn := e.Hostname + ".local"
 		sysIPs, sysErr := client.SystemResolve(fqdn)
 		cliIPs, cliErr := client.ClientResolve(opt, fqdn)
 		fmt.Printf("  %-24s system=%-28s client=%s\n", fqdn, ipResult(sysIPs, sysErr), ipResult(cliIPs, cliErr))
+		if e.Conflict != nil {
+			conflicted = append(conflicted, fmt.Sprintf("%s (%s, %d claimant(s))", fqdn, e.Conflict.Reason, len(e.Conflict.Claims)))
+		}
+	}
+	if len(conflicted) > 0 {
+		fmt.Println("Hostname conflicts (marked only; check with mdns-cli query <host>):")
+		for _, c := range conflicted {
+			fmt.Printf("  %s\n", c)
+		}
 	}
 }
 

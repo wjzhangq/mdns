@@ -29,6 +29,9 @@ type Entry struct {
 	Seq         uint64    `json:"seq"`
 	UpdatedAt   time.Time `json:"updated_at"`
 	ExpiresAt   time.Time `json:"expires_at,omitempty"`
+	// Conflict is computed by the registry that serves the entry; it is never
+	// trusted from the wire by another registry.
+	Conflict *Conflict `json:"conflict,omitempty"`
 }
 
 // Clone returns a deep copy safe for concurrent use.
@@ -40,19 +43,30 @@ func (e Entry) Clone() Entry {
 		svc.Types = append([]string(nil), svc.Types...)
 		c.Services[i] = svc
 	}
+	c.Conflict = e.Conflict.Clone()
 	return c
 }
 
 // Registry holds local and remote entries.
 type Registry struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	entries map[string]Entry
-	onLocal func(Entry)
+	mu         sync.Mutex
+	ttl        time.Duration
+	entries    map[string]Entry
+	onLocal    func(Entry)
+	claims     map[string]map[string]Claim // hostname -> origin -> latest claim
+	seqJumps   map[string]time.Time        // hostname -> last suspicious seq jump
+	flagged    map[string]bool             // hostnames already reported to onConflict
+	onConflict func(hostname string, c Conflict)
 }
 
 func New(ttl time.Duration) *Registry {
-	return &Registry{ttl: ttl, entries: map[string]Entry{}}
+	return &Registry{
+		ttl:      ttl,
+		entries:  map[string]Entry{},
+		claims:   map[string]map[string]Claim{},
+		seqJumps: map[string]time.Time{},
+		flagged:  map[string]bool{},
+	}
 }
 
 // SetOnLocalChange registers a callback used to notify the sync layer.
@@ -105,21 +119,30 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	if e.Hostname == "" || e.Origin == "" {
 		return false
 	}
+	e.Conflict = nil
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	cur, ok := r.entries[e.Hostname]
-	if ok && cur.Origin == e.Origin {
-		if e.Seq <= cur.Seq {
-			return false
-		}
-	} else if ok {
-		if e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin) {
-			return false
-		}
+	r.recordClaimLocked(e, now)
+	if ok && cur.Origin == e.Origin && e.Seq > cur.Seq+SeqJumpThreshold {
+		r.seqJumps[e.Hostname] = now
 	}
-	e.ExpiresAt = now.Add(r.ttl)
-	r.entries[e.Hostname] = e.Clone()
-	return true
+	accepted := true
+	if ok && cur.Origin == e.Origin {
+		accepted = e.Seq > cur.Seq
+	} else if ok {
+		accepted = !(e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin))
+	}
+	if accepted {
+		e.ExpiresAt = now.Add(r.ttl)
+		r.entries[e.Hostname] = e.Clone()
+	}
+	newly := r.newConflictLocked(e.Hostname, now)
+	cb := r.onConflict
+	r.mu.Unlock()
+	if newly != nil && cb != nil {
+		cb(e.Hostname, *newly)
+	}
+	return accepted
 }
 
 // Touch extends the TTL of the stored entry when e repeats it (same origin and
@@ -163,6 +186,12 @@ func (r *Registry) RemoveOrigin(origin string) {
 			delete(r.entries, k)
 		}
 	}
+	for host, byOrigin := range r.claims {
+		delete(byOrigin, origin)
+		if len(byOrigin) == 0 {
+			delete(r.claims, host)
+		}
+	}
 }
 
 // Expire removes entries past their TTL.
@@ -174,15 +203,19 @@ func (r *Registry) Expire(now time.Time) {
 			delete(r.entries, k)
 		}
 	}
+	r.pruneConflictsLocked(now)
 }
 
-// List returns a sorted snapshot of all entries.
+// List returns a sorted snapshot of all entries, annotated with conflicts.
 func (r *Registry) List() []Entry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now()
 	out := make([]Entry, 0, len(r.entries))
 	for _, e := range r.entries {
-		out = append(out, e.Clone())
+		c := e.Clone()
+		c.Conflict = r.conflictLocked(e.Hostname, now)
+		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
 	return out
@@ -193,10 +226,13 @@ func (r *Registry) Find(q string) []Entry {
 	q = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(q), "."))
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now()
 	var out []Entry
 	for _, e := range r.entries {
 		if entryMatches(e, q) {
-			out = append(out, e.Clone())
+			c := e.Clone()
+			c.Conflict = r.conflictLocked(e.Hostname, now)
+			out = append(out, c)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })

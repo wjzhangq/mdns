@@ -48,6 +48,9 @@ func ContentEqual(a, b registry.Entry) bool {
 		!a.UpdatedAt.Equal(b.UpdatedAt) {
 		return false
 	}
+	if ConflictReason(a) != ConflictReason(b) {
+		return false
+	}
 	if !sameStrings(ipStrings(a.IPs), ipStrings(b.IPs)) {
 		return false
 	}
@@ -78,6 +81,14 @@ func EntriesEqual(a, b []registry.Entry) bool {
 		}
 	}
 	return true
+}
+
+// ConflictReason returns the entry's conflict reason, or "" when unflagged.
+func ConflictReason(e registry.Entry) string {
+	if e.Conflict == nil {
+		return ""
+	}
+	return e.Conflict.Reason
 }
 
 func ipStrings(ips []net.IP) []string {
@@ -155,6 +166,16 @@ func (s *monitorState) apply(e registry.Entry, now time.Time) *MonitorEvent {
 		return nil
 	}
 	return &MonitorEvent{At: now, Kind: ChangeUpdated, Entry: e.Clone()}
+}
+
+// applyAnnounce applies an entry announced by its own origin. Origins never
+// annotate themselves, so a conflict learned from the last snapshot is kept
+// until the next snapshot says otherwise.
+func (s *monitorState) applyAnnounce(e registry.Entry, now time.Time) *MonitorEvent {
+	if cur, ok := s.entries[e.Hostname]; ok && cur.entry.Origin == e.Origin {
+		e.Conflict = cur.entry.Conflict.Clone()
+	}
+	return s.apply(e, now)
 }
 
 func (s *monitorState) applySnapshot(entries []registry.Entry, now time.Time) []MonitorEvent {
@@ -260,7 +281,7 @@ func Watch(ctx context.Context, opt Options, wopt WatchOptions, onChange func(Mo
 					if e.Origin != m.Origin {
 						continue
 					}
-					if ev := st.apply(e, now); ev != nil {
+					if ev := st.applyAnnounce(e, now); ev != nil {
 						events = append(events, *ev)
 					}
 				}
