@@ -32,7 +32,7 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	ifaces, reports, err := platform.Select(cfg.Ifaces)
+	ifaces, reports, err := platform.SelectWithIPs(cfg.Ifaces, cfg.IPs)
 	if err != nil {
 		fatal(err)
 	}
@@ -82,7 +82,7 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 		IPs:         ips,
 		Domain:      cfg.Domain,
 		DisplayName: cfg.Name,
-		Ports:       ports.ProbeAll(cfg.Ports, ips, ports.DefaultTimeout),
+		Services:    servicesFor(cfg, ports.ProbeAll(cfg.Ports(), ips, ports.DefaultTimeout)),
 	}
 
 	if err := platform.MulticastSelfCheck(&ifaces[0].Net, cfg.Group); err != nil {
@@ -119,7 +119,7 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 	for _, r := range responders {
 		r.Update(txt)
 	}
-	logf("service mode: %s.local (os=%s, ports=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Ports), len(ifaces))
+	logf("service mode: %s.local (os=%s, services=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Services), len(ifaces))
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -183,7 +183,8 @@ func (s *serviceRuntime) close() {
 }
 
 func (s *serviceRuntime) portMonitor(stop <-chan struct{}) {
-	if len(s.cfg.Ports) == 0 {
+	portList := s.cfg.Ports()
+	if len(portList) == 0 {
 		return
 	}
 	t := time.NewTicker(s.cfg.PortCheck)
@@ -194,16 +195,16 @@ func (s *serviceRuntime) portMonitor(stop <-chan struct{}) {
 			return
 		case <-t.C:
 			cur := s.currentEntry()
-			fresh := ports.ProbeAll(s.cfg.Ports, cur.IPs, ports.DefaultTimeout)
+			fresh := servicesFor(s.cfg, ports.ProbeAll(portList, cur.IPs, ports.DefaultTimeout))
 			updated, changed := s.updateEntry(func(e *registry.Entry) bool {
-				if !ports.Changed(e.Ports, fresh) {
+				if !ports.Changed(e.Services, fresh) {
 					return false
 				}
-				e.Ports = fresh
+				e.Services = fresh
 				return true
 			})
 			if changed {
-				logf("port state changed: %s", compactPorts(updated.Ports))
+				logf("port state changed: %s", compactServices(updated.Services))
 			}
 		}
 	}
@@ -217,7 +218,7 @@ func (s *serviceRuntime) ipMonitor(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			now, _, err := platform.Select(s.cfg.Ifaces)
+			now, _, err := platform.SelectWithIPs(s.cfg.Ifaces, s.cfg.IPs)
 			if err != nil {
 				logf("interface rescan failed: %v", err)
 				continue
@@ -345,9 +346,6 @@ func ifaceNames(ifaces []platform.Iface) string {
 }
 
 func collectIPs(cfg config.Config, ifaces []platform.Iface) []net.IP {
-	if len(cfg.IPs) > 0 {
-		return append([]net.IP(nil), cfg.IPs...)
-	}
 	var out []net.IP
 	seen := map[string]bool{}
 	for _, ifc := range ifaces {
@@ -362,9 +360,6 @@ func collectIPs(cfg config.Config, ifaces []platform.Iface) []net.IP {
 }
 
 func ifcIPs(cfg config.Config, ifc platform.Iface) []net.IP {
-	if len(cfg.IPs) > 0 {
-		return append([]net.IP(nil), cfg.IPs...)
-	}
 	return ifc.IPs
 }
 
@@ -388,13 +383,28 @@ func buildTXT(e registry.Entry) []string {
 	if e.Domain != "" {
 		kv = append(kv, "domain="+e.Domain)
 	}
-	if len(e.Ports) > 0 {
-		kv = append(kv, "ports="+compactPorts(e.Ports))
+	if len(e.Services) > 0 {
+		kv = append(kv, "ports="+compactPorts(e.Services))
+		kv = append(kv, "svc="+compactServices(e.Services))
 	}
 	return mdns.TXTStrings(kv...)
 }
 
-func compactPorts(list []registry.PortStatus) string {
+// servicesFor attaches configured service types to probed port states.
+func servicesFor(cfg config.Config, probed []registry.Service) []registry.Service {
+	types := map[uint16][]string{}
+	for _, spec := range cfg.Services {
+		types[spec.Port] = spec.Types
+	}
+	out := make([]registry.Service, len(probed))
+	for i, svc := range probed {
+		svc.Types = append([]string(nil), types[svc.Port]...)
+		out[i] = svc
+	}
+	return out
+}
+
+func compactPorts(list []registry.Service) string {
 	parts := make([]string, 0, len(list))
 	for _, p := range list {
 		state := "c"
@@ -402,6 +412,20 @@ func compactPorts(list []registry.PortStatus) string {
 			state = "o"
 		}
 		parts = append(parts, fmt.Sprintf("%d:%s", p.Port, state))
+	}
+	return strings.Join(parts, ",")
+}
+
+// compactServices encodes "port:type+type:state" entries; untyped services
+// keep an empty type field, e.g. "22::o".
+func compactServices(list []registry.Service) string {
+	parts := make([]string, 0, len(list))
+	for _, p := range list {
+		state := "c"
+		if p.State == "open" {
+			state = "o"
+		}
+		parts = append(parts, fmt.Sprintf("%d:%s:%s", p.Port, strings.Join(p.Types, "+"), state))
 	}
 	return strings.Join(parts, ",")
 }
@@ -446,7 +470,7 @@ func newOrigin() string {
 
 func runServiceCmd(args []string) {
 	if len(args) == 0 {
-		fatal(fmt.Errorf("usage: mdnsd service install|uninstall -- <mdnsd args...>"))
+		fatal(fmt.Errorf("usage: mdnsd service install -- <serve args...> | mdnsd service uninstall"))
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -457,6 +481,13 @@ func runServiceCmd(args []string) {
 		rest := args[1:]
 		if len(rest) > 0 && rest[0] == "--" {
 			rest = rest[1:]
+		}
+		cfg, err := config.ParseArgs(rest)
+		if err != nil {
+			fatal(err)
+		}
+		if cfg.Mode != config.ModeService {
+			fatal(fmt.Errorf("service install requires serve arguments"))
 		}
 		path, err := service.Install(exe, rest)
 		if err != nil {

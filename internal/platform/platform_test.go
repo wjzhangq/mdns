@@ -1,6 +1,9 @@
 package platform
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestNameIsVirtual(t *testing.T) {
 	for _, n := range []string{"docker0", "br-1234", "vethabc", "lo0", "utun3", "tailscale0"} {
@@ -12,5 +15,22 @@ func TestNameIsVirtual(t *testing.T) {
 		if ok, why := nameIsVirtual(n); ok {
 			t.Errorf("%s should not be virtual (%s)", n, why)
 		}
+	}
+}
+
+func TestNarrowIPs(t *testing.T) {
+	ifaces := []Iface{
+		{Net: net.Interface{Name: "en0"}, IPs: []net.IP{net.ParseIP("192.168.1.10"), net.ParseIP("192.168.1.11")}},
+		{Net: net.Interface{Name: "en1"}, IPs: []net.IP{net.ParseIP("10.0.0.5")}},
+	}
+	got, err := narrowIPs(ifaces, []net.IP{net.ParseIP("192.168.1.11")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Net.Name != "en0" || len(got[0].IPs) != 1 || !got[0].IPs[0].Equal(net.ParseIP("192.168.1.11")) {
+		t.Fatalf("narrowed = %+v", got)
+	}
+	if _, err := narrowIPs(ifaces, []net.IP{net.ParseIP("192.0.2.1")}); err == nil {
+		t.Fatal("expected error for missing address")
 	}
 }

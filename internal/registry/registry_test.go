@@ -85,3 +85,21 @@ func TestRefreshExtendsTTL(t *testing.T) {
 		t.Fatalf("entry should expire after refreshed TTL: %+v", r.List())
 	}
 }
+
+func TestServicesCloneAndPreserve(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now()
+	e := r.SetLocal(Entry{Origin: "o1", Hostname: "dev-01", Services: []Service{
+		{Port: 8080, Types: []string{"http", "openai-compatible"}, State: "open"},
+	}}, now)
+	e.Services[0].Types[0] = "mutated"
+	got := r.Find("dev-01")[0]
+	if got.Services[0].Types[0] != "http" && got.Services[0].Types[0] != "openai-compatible" {
+		t.Fatalf("entry was mutated through returned copy: %+v", got.Services)
+	}
+	// An update without services keeps the previous services.
+	e2 := r.SetLocal(Entry{Origin: "o1", Hostname: "dev-01"}, now.Add(time.Second))
+	if len(e2.Services) != 1 || e2.Services[0].Port != 8080 || len(e2.Services[0].Types) != 2 {
+		t.Fatalf("services not preserved: %+v", e2.Services)
+	}
+}

@@ -5,12 +5,18 @@ platform-specific code lives.
 
 ## Processes
 
-- `mdnsd <hostname> [port1,port2,...] [flags]` — service mode (publisher).
+- `mdnsd serve [flags]` — service mode (publisher). Hostname comes from
+  `--host` or the sanitized local OS hostname; services come from repeated
+  `--service <port>[:<type>[,...]]` flags.
   - Publishes mDNS records, participates in the sync channel, answers snapshot
     requests, probes configured TCP ports.
-- `mdnsd [flags]` — consumer mode (no hostname).
+- `mdnsd consume [flags]` — consumer mode.
   - Joins the sync channel, listens to announcements, caches the registry **in
     memory only**. Never publishes and never answers snapshot requests.
+- Interface/address narrowing: `--iface` picks explicit interfaces (virtual-name
+  filtering is skipped for explicit names); `--ip` restricts published
+  addresses and must be assigned to the selected interface(s). With only
+  `--ip`, the owning interface(s) are chosen.
 - `mdns-cli list|query|doctor` — stateless client. Works without a local daemon.
 
 ## mDNS records (port 5353, group 224.0.0.251)
@@ -20,7 +26,7 @@ platform-specific code lives.
 | A / AAAA | `<hostname>.local` | Published interface addresses |
 | PTR | `_mdnsreg._udp.local` | `<hostname>._mdnsreg._udp.local` |
 | SRV | `<hostname>._mdnsreg._udp.local` | `<hostname>.local`, sync port |
-| TXT | `<hostname>._mdnsreg._udp.local` | `id=`, `os=`, `name=`, `domain=`, `ports=8080:o,3000:c`, `ver=` |
+| TXT | `<hostname>._mdnsreg._udp.local` | `id=`, `os=`, `name=`, `domain=`, `ports=8080:o,3000:c` (legacy), `svc=8080:openai-compatible+http:o,3000::c`, `ver=` |
 
 - Start performs RFC 6762-style probing (3 queries); a conflicting A record
   pointing at another IP causes the label to become `<name>-2`, `<name>-3`, ...
@@ -50,12 +56,22 @@ a node's periodic announce refreshes the TTL of its local entry. Announce
 entries must carry `origin` equal to the message origin, and snapshot replies
 are only sent when `reply_addr` matches the source IP of the request.
 
-## Port status
+## Services and port status
 
-- TCP only. Positional arguments after hostname are ports (`8080,3000`).
-- Every `--port-check` (default 15s) the daemon dials `<external-ip>:<port>`
-  for each published interface IP. Loopback addresses (127.0.0.0/8, ::1) are
-  never probed, so a service bound only to 127.0.0.1 reports `closed`.
+- TCP only. Ports are declared with `--service <port>[:<type>[,<type>...]]`;
+  service types are lowercase tokens matching `[a-z0-9][a-z0-9._-]{0,31}`
+  (recommended: `http`, `https`, `ssh`, `openai-compatible`, `video`, `rtsp`).
+  A port may carry several types and shares one open/closed state.
+- Entries carry `services` in sync JSON: `{port, types, state, checked_at}`.
+  Mixed-version nodes may drop `services` when relaying snapshots; consumers
+  treat a missing field as untyped services.
+- `svc=` TXT encoding is `port:type+type:state` per item (comma separated);
+  untyped services encode an empty type field (`22::o`). `ports=` is kept for
+  older readers and carries the same states without types.
+- Every `--port-check` (default 15s) the daemon dials `<published-ip>:<port>`
+  for each published IP (`--ip` narrowing applies). Loopback addresses
+  (127.0.0.0/8, ::1) are never probed, so a service bound only to 127.0.0.1
+  reports `closed`.
 - State changes bump `seq` and trigger an immediate announce and TXT update.
 
 ## Interface selection

@@ -45,43 +45,89 @@ func nameIsVirtual(name string) (bool, string) {
 // Select picks the interface(s) to use. When only is empty it filters out
 // virtual interfaces and prefers the interface holding the default route.
 func Select(only []string) ([]Iface, []Report, error) {
+	return SelectWithIPs(only, nil)
+}
+
+// SelectWithIPs selects interfaces like Select and then narrows the published
+// addresses to ips when it is non-empty. With only empty, interfaces owning
+// the requested addresses are chosen instead of the default-route interface.
+func SelectWithIPs(only []string, ips []net.IP) ([]Iface, []Report, error) {
 	all, err := net.Interfaces()
 	if err != nil {
 		return nil, nil, err
 	}
 	var reports []Report
-	var eligible []Iface
-	byName := map[string]Iface{}
-	for _, ni := range all {
-		ips, reason := usableAddrs(&ni)
-		entry := Iface{Net: ni, IPs: ips}
-		byName[ni.Name] = entry
-		if reason != "" {
-			reports = append(reports, Report{Name: ni.Name, State: "skipped", Reason: reason})
-			continue
-		}
-		eligible = append(eligible, entry)
-	}
-
 	if len(only) > 0 {
+		byName := map[string]*net.Interface{}
+		for i := range all {
+			byName[all[i].Name] = &all[i]
+		}
 		var out []Iface
 		for _, name := range only {
-			e, ok := byName[name]
+			ni, ok := byName[name]
 			if !ok {
 				return nil, reports, fmt.Errorf("interface %q not found", name)
 			}
-			if e.Net.Flags&net.FlagUp == 0 {
+			if ni.Flags&net.FlagUp == 0 {
 				return nil, reports, fmt.Errorf("interface %q is down", name)
 			}
-			if len(e.IPs) == 0 {
-				return nil, reports, fmt.Errorf("interface %q has no usable address", name)
+			addrs, reason := usableAddrs(ni, false)
+			if len(addrs) == 0 {
+				return nil, reports, fmt.Errorf("interface %q has no usable address (%s)", name, reason)
 			}
-			out = append(out, e)
+			out = append(out, Iface{Net: *ni, IPs: addrs})
 			reports = append(reports, Report{Name: name, State: "selected", Reason: "explicitly requested"})
+		}
+		out, err := narrowIPs(out, ips)
+		if err != nil {
+			return nil, reports, err
 		}
 		return out, reports, nil
 	}
 
+	// Address-only narrowing: pick the interfaces that own the requested IPs.
+	if len(ips) > 0 {
+		var out []Iface
+		for i := range all {
+			ni := &all[i]
+			if ni.Flags&net.FlagUp == 0 || ni.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, _ := usableAddrs(ni, false)
+			var keep []net.IP
+			for _, ip := range addrs {
+				for _, want := range ips {
+					if ip.Equal(want) {
+						keep = append(keep, ip)
+						break
+					}
+				}
+			}
+			if len(keep) > 0 {
+				out = append(out, Iface{Net: *ni, IPs: keep})
+				reports = append(reports, Report{Name: ni.Name, State: "selected", Reason: "owns requested address"})
+			}
+		}
+		if len(out) == 0 {
+			return nil, reports, fmt.Errorf("no interface owns the requested address(es)")
+		}
+		out, err := narrowIPs(out, ips)
+		if err != nil {
+			return nil, reports, err
+		}
+		return out, reports, nil
+	}
+
+	var eligible []Iface
+	for i := range all {
+		ni := &all[i]
+		addrs, reason := usableAddrs(ni, true)
+		if reason != "" {
+			reports = append(reports, Report{Name: ni.Name, State: "skipped", Reason: reason})
+			continue
+		}
+		eligible = append(eligible, Iface{Net: *ni, IPs: addrs})
+	}
 	if len(eligible) == 0 {
 		return nil, reports, fmt.Errorf("no usable multicast-capable interface found")
 	}
@@ -110,15 +156,56 @@ func Select(only []string) ([]Iface, []Report, error) {
 	return []Iface{chosen}, reports, nil
 }
 
-func usableAddrs(ni *net.Interface) ([]net.IP, string) {
+// narrowIPs keeps only requested addresses on each interface and fails when a
+// requested address is missing from the given set.
+func narrowIPs(ifaces []Iface, want []net.IP) ([]Iface, error) {
+	if len(want) == 0 {
+		return ifaces, nil
+	}
+	used := make([]bool, len(want))
+	var out []Iface
+	for _, ifc := range ifaces {
+		var keep []net.IP
+		for _, ip := range ifc.IPs {
+			for i, w := range want {
+				if ip.Equal(w) {
+					keep = append(keep, ip)
+					used[i] = true
+					break
+				}
+			}
+		}
+		if len(keep) > 0 {
+			c := ifc
+			c.IPs = keep
+			out = append(out, c)
+		}
+	}
+	var missing []string
+	for i, ok := range used {
+		if !ok {
+			missing = append(missing, want[i].String())
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("ip %s not available on the selected interface(s)", strings.Join(missing, ","))
+	}
+	return out, nil
+}
+
+// usableAddrs returns the routable unicast addresses of ni. skipVirtual applies
+// the interface-name blacklist used for automatic selection.
+func usableAddrs(ni *net.Interface, skipVirtual bool) ([]net.IP, string) {
 	if ni.Flags&net.FlagUp == 0 {
 		return nil, "interface is down"
 	}
 	if ni.Flags&net.FlagLoopback != 0 {
 		return nil, "loopback interface"
 	}
-	if vio, why := nameIsVirtual(ni.Name); vio {
-		return nil, why
+	if skipVirtual {
+		if vio, why := nameIsVirtual(ni.Name); vio {
+			return nil, why
+		}
 	}
 	if ni.Flags&net.FlagMulticast == 0 {
 		return nil, "multicast not supported"

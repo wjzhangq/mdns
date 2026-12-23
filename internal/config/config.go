@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,14 +25,23 @@ const (
 	ModeService
 )
 
-var hostnameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+var (
+	hostnameRe    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+	serviceTypeRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+)
+
+// ServiceSpec describes one configured TCP port and its optional service types.
+type ServiceSpec struct {
+	Port  uint16
+	Types []string
+}
 
 // Config is the full runtime configuration, parsed from command line arguments.
 // No configuration file is supported by design.
 type Config struct {
 	Mode         Mode
 	Hostname     string
-	Ports        []uint16
+	Services     []ServiceSpec
 	Name         string
 	Domain       string
 	IPs          []net.IP
@@ -44,8 +54,16 @@ type Config struct {
 	StateDir     string
 }
 
-// ParseArgs parses `mdnsd <hostname> [port1,port2,...] [flags]`.
-// With no hostname the daemon runs in consumer mode.
+// Ports returns the configured ports in declaration order.
+func (c Config) Ports() []uint16 {
+	out := make([]uint16, 0, len(c.Services))
+	for _, s := range c.Services {
+		out = append(out, s.Port)
+	}
+	return out
+}
+
+// ParseArgs parses `mdnsd <serve|consume> [flags]`.
 func ParseArgs(args []string) (Config, error) {
 	cfg := Config{
 		SyncInterval: DefaultInterval,
@@ -54,14 +72,26 @@ func ParseArgs(args []string) (Config, error) {
 		MdnsPort:     DefaultMdnsPort,
 		SyncPort:     DefaultSyncPort,
 	}
-	var positional []string
-	var ipStrs []string
+	if len(args) == 0 {
+		return cfg, fmt.Errorf("usage: mdnsd <serve|consume> [flags]")
+	}
+	switch args[0] {
+	case "serve":
+		cfg.Mode = ModeService
+	case "consume":
+		cfg.Mode = ModeConsumer
+	default:
+		return cfg, fmt.Errorf("unknown command %q (expected serve or consume)", args[0])
+	}
+	rest := args[1:]
 
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if !strings.HasPrefix(a, "-") {
-			positional = append(positional, a)
-			continue
+	var ipStrs, serviceSpecs []string
+	var hostSet bool
+
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			return cfg, fmt.Errorf("unexpected argument %q", a)
 		}
 		key := strings.TrimLeft(a, "-")
 		val := ""
@@ -69,16 +99,33 @@ func ParseArgs(args []string) (Config, error) {
 			val = key[j+1:]
 			key = key[:j]
 		} else {
-			if i+1 >= len(args) {
+			if i+1 >= len(rest) {
 				return cfg, fmt.Errorf("flag --%s requires a value", key)
 			}
 			i++
-			val = args[i]
+			val = rest[i]
 		}
 		switch key {
+		case "host":
+			if cfg.Mode == ModeConsumer {
+				return cfg, fmt.Errorf("consume does not accept --host")
+			}
+			cfg.Hostname = val
+			hostSet = true
+		case "service":
+			if cfg.Mode == ModeConsumer {
+				return cfg, fmt.Errorf("consume does not accept --service")
+			}
+			serviceSpecs = append(serviceSpecs, val)
 		case "name":
+			if cfg.Mode == ModeConsumer {
+				return cfg, fmt.Errorf("consume does not accept --name")
+			}
 			cfg.Name = val
 		case "domain":
+			if cfg.Mode == ModeConsumer {
+				return cfg, fmt.Errorf("consume does not accept --domain")
+			}
 			cfg.Domain = val
 		case "ip":
 			ipStrs = append(ipStrs, splitList(val)...)
@@ -116,19 +163,6 @@ func ParseArgs(args []string) (Config, error) {
 			return cfg, fmt.Errorf("unknown flag --%s", key)
 		}
 	}
-
-	if len(positional) > 0 {
-		cfg.Hostname = positional[0]
-		for _, p := range positional[1:] {
-			for _, s := range splitList(p) {
-				n, err := strconv.Atoi(s)
-				if err != nil || n <= 0 || n > 65535 {
-					return cfg, fmt.Errorf("invalid tcp port %q", s)
-				}
-				cfg.Ports = append(cfg.Ports, uint16(n))
-			}
-		}
-	}
 	for _, s := range ipStrs {
 		ip := net.ParseIP(s)
 		if ip == nil {
@@ -136,34 +170,134 @@ func ParseArgs(args []string) (Config, error) {
 		}
 		cfg.IPs = append(cfg.IPs, ip)
 	}
+	if cfg.Mode == ModeService {
+		if !hostSet {
+			h, err := DefaultHostname()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.Hostname = h
+		}
+		services, err := parseServices(serviceSpecs)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Services = services
+	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
 }
 
+// DefaultHostname returns the sanitized local OS hostname as a DNS label.
+func DefaultHostname() (string, error) {
+	h, err := os.Hostname()
+	if err != nil {
+		return "", fmt.Errorf("cannot read OS hostname (%v); pass --host", err)
+	}
+	label := SanitizeHostname(h)
+	if label == "" {
+		return "", fmt.Errorf("OS hostname %q has no usable label; pass --host", h)
+	}
+	return label, nil
+}
+
+// SanitizeHostname converts an arbitrary host name into a valid DNS label:
+// lowercase, invalid characters replaced by "-", leading/trailing "-" trimmed,
+// and the result truncated to 63 characters.
+func SanitizeHostname(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b []byte
+	lastDash := false
+	for _, r := range s {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isAlnum {
+			b = append(b, byte(r))
+			lastDash = false
+		} else {
+			if len(b) == 0 || lastDash {
+				continue
+			}
+			b = append(b, '-')
+			lastDash = true
+		}
+		if len(b) >= 63 {
+			break
+		}
+	}
+	return strings.Trim(string(b), "-")
+}
+
+func parseServices(raws []string) ([]ServiceSpec, error) {
+	var out []ServiceSpec
+	index := map[uint16]int{}
+	for _, raw := range raws {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil, fmt.Errorf("invalid --service %q: empty specification", raw)
+		}
+		portPart, typesPart, hasTypes := strings.Cut(raw, ":")
+		n, err := strconv.Atoi(strings.TrimSpace(portPart))
+		if err != nil || n <= 0 || n > 65535 {
+			return nil, fmt.Errorf("invalid service port in %q", raw)
+		}
+		port := uint16(n)
+		var types []string
+		if hasTypes {
+			for _, t := range strings.Split(typesPart, ",") {
+				t = strings.ToLower(strings.TrimSpace(t))
+				if t == "" {
+					return nil, fmt.Errorf("invalid service type in %q", raw)
+				}
+				if !serviceTypeRe.MatchString(t) {
+					return nil, fmt.Errorf("invalid service type %q in %q", t, raw)
+				}
+				types = appendUnique(types, t)
+			}
+			if len(types) == 0 {
+				return nil, fmt.Errorf("invalid --service %q: missing service type", raw)
+			}
+		}
+		if i, ok := index[port]; ok {
+			out[i].Types = appendUnique(out[i].Types, types...)
+			continue
+		}
+		index[port] = len(out)
+		out = append(out, ServiceSpec{Port: port, Types: types})
+	}
+	return out, nil
+}
+
+func appendUnique(list []string, items ...string) []string {
+	for _, it := range items {
+		found := false
+		for _, existing := range list {
+			if existing == it {
+				found = true
+				break
+			}
+		}
+		if !found {
+			list = append(list, it)
+		}
+	}
+	return list
+}
+
 func (c *Config) Validate() error {
 	if gip := net.ParseIP(c.Group); gip == nil || !gip.IsMulticast() {
 		return fmt.Errorf("invalid multicast group %q", c.Group)
 	}
-	if c.Hostname == "" {
-		if c.Name != "" || c.Domain != "" || len(c.Ports) > 0 {
-			return fmt.Errorf("consumer mode (no hostname) accepts no name/domain/ports")
+	if c.Mode == ModeConsumer {
+		if c.Hostname != "" || c.Name != "" || c.Domain != "" || len(c.Services) > 0 {
+			return fmt.Errorf("consume mode accepts no host/name/domain/service")
 		}
-		c.Mode = ModeConsumer
 		return nil
 	}
 	if len(c.Hostname) > 63 || !hostnameRe.MatchString(c.Hostname) {
 		return fmt.Errorf("invalid hostname %q", c.Hostname)
 	}
-	seen := map[uint16]bool{}
-	for _, p := range c.Ports {
-		if seen[p] {
-			return fmt.Errorf("duplicate port %d", p)
-		}
-		seen[p] = true
-	}
-	c.Mode = ModeService
 	return nil
 }
 

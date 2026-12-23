@@ -25,6 +25,18 @@ type cliFlags struct {
 	jsonOut    bool
 	verify     bool
 	systemOnly bool
+	types      multiFlag
+	open       bool
+	domain     string
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string { return strings.Join(*m, ",") }
+
+func (m *multiFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
 }
 
 func main() {
@@ -43,6 +55,9 @@ func main() {
 	fs.BoolVar(&f.jsonOut, "json", false, "JSON output")
 	fs.BoolVar(&f.verify, "verify-ports", false, "dial each advertised port from this client")
 	fs.BoolVar(&f.systemOnly, "system", false, "resolve using the OS resolver")
+	fs.Var(&f.types, "type", "filter by service type (repeatable or comma separated)")
+	fs.BoolVar(&f.open, "open", false, "only show open services")
+	fs.StringVar(&f.domain, "domain", "", "filter by domain")
 	_ = fs.Parse(reorderArgs(os.Args[2:]))
 
 	opt, err := buildOptions(f)
@@ -69,7 +84,7 @@ func main() {
 // reorderArgs moves positional arguments after flags so that flags may be
 // given on either side of the query target.
 func reorderArgs(args []string) []string {
-	boolFlags := map[string]bool{"json": true, "verify-ports": true, "system": true}
+	boolFlags := map[string]bool{"json": true, "verify-ports": true, "system": true, "open": true}
 	var flagsPart, pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -129,20 +144,42 @@ func cmdList(opt client.Options, f cliFlags) {
 	if err != nil {
 		fail(err)
 	}
+	filtered := len(f.types) > 0 || f.open || f.domain != ""
+	entries = client.FilterEntries(entries, client.FilterOptions{
+		Types:    f.types,
+		OnlyOpen: f.open,
+		Domain:   f.domain,
+	})
 	if f.jsonOut {
 		printJSON(entries)
 		return
 	}
 	if len(entries) == 0 {
-		fmt.Println("no registered hosts found")
+		if filtered {
+			fmt.Println("no matching services found")
+		} else {
+			fmt.Println("no registered hosts found")
+		}
 		return
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "HOSTNAME(.local)\tOS HOSTNAME\tNAME\tDOMAIN\tIP\tPORTS\tUPDATED")
+	fmt.Fprintln(tw, "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP")
 	for _, e := range entries {
-		fmt.Fprintf(tw, "%s.local\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			e.Hostname, dash(e.OSHostname), dash(e.DisplayName), dash(e.Domain),
-			joinIPs(e.IPs), formatPorts(e.Ports), formatTime(e.UpdatedAt))
+		if len(e.Services) == 0 {
+			fmt.Fprintf(tw, "%s.local\t%s\t-\t-\t-\t%s\n",
+				e.Hostname, dash(e.Domain), joinIPs(e.IPs))
+			continue
+		}
+		for _, svc := range e.Services {
+			types := svc.Types
+			if len(types) == 0 {
+				types = []string{""}
+			}
+			for _, t := range types {
+				fmt.Fprintf(tw, "%s.local\t%s\t%d\t%s\t%s\t%s\n",
+					e.Hostname, dash(e.Domain), svc.Port, dash(t), svc.State, joinIPs(e.IPs))
+			}
+		}
 	}
 	tw.Flush()
 }
@@ -186,18 +223,19 @@ func printEntry(opt client.Options, e registry.Entry, f cliFlags) {
 	cliIPs, cliErr := client.ClientResolve(opt, fqdn)
 	fmt.Printf("Client resolve:  %s\n", ipResult(cliIPs, cliErr))
 
-	if len(e.Ports) == 0 {
-		fmt.Println("Ports:           none configured")
+	if len(e.Services) == 0 {
+		fmt.Println("Services:        none configured")
 		return
 	}
-	fmt.Println("Ports:")
-	for _, p := range e.Ports {
-		state := p.State
+	fmt.Println("Services:")
+	for _, svc := range e.Services {
+		state := svc.State
 		if f.verify {
-			verified := client.VerifyPort(e.IPs, p.Port, 500*time.Millisecond)
+			verified := client.VerifyPort(e.IPs, svc.Port, 500*time.Millisecond)
 			state = fmt.Sprintf("%s (verified: %v)", state, verified)
 		}
-		fmt.Printf("  - tcp/%-5d %-6s checked %s\n", p.Port, state, formatTime(p.CheckedAt))
+		fmt.Printf("  - tcp/%-5d %-28s %-6s checked %s\n",
+			svc.Port, dash(strings.Join(svc.Types, ", ")), state, formatTime(svc.CheckedAt))
 	}
 }
 
@@ -263,17 +301,6 @@ func joinIPs(ips []net.IP) string {
 	var s []string
 	for _, ip := range ips {
 		s = append(s, ip.String())
-	}
-	return strings.Join(s, ",")
-}
-
-func formatPorts(list []registry.PortStatus) string {
-	if len(list) == 0 {
-		return "-"
-	}
-	var s []string
-	for _, p := range list {
-		s = append(s, fmt.Sprintf("%d/%s", p.Port, p.State))
 	}
 	return strings.Join(s, ",")
 }

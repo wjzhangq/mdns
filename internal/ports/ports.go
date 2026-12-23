@@ -18,8 +18,8 @@ const (
 // reachable addresses. Addresses are dialed concurrently and the first success
 // wins. Loopback addresses are never added here by the daemon, so a service
 // bound only to 127.0.0.1 reports "closed".
-func Probe(port uint16, ips []net.IP, timeout time.Duration) registry.PortStatus {
-	st := registry.PortStatus{Port: port, State: "closed", CheckedAt: time.Now()}
+func Probe(port uint16, ips []net.IP, timeout time.Duration) registry.Service {
+	st := registry.Service{Port: port, State: "closed", CheckedAt: time.Now()}
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
@@ -56,8 +56,8 @@ func Probe(port uint16, ips []net.IP, timeout time.Duration) registry.PortStatus
 
 // ProbeAll probes every configured port against ips with bounded parallelism,
 // preserving the configured port order.
-func ProbeAll(list []uint16, ips []net.IP, timeout time.Duration) []registry.PortStatus {
-	out := make([]registry.PortStatus, len(list))
+func ProbeAll(list []uint16, ips []net.IP, timeout time.Duration) []registry.Service {
+	out := make([]registry.Service, len(list))
 	if len(list) == 0 {
 		return out
 	}
@@ -77,7 +77,7 @@ func ProbeAll(list []uint16, ips []net.IP, timeout time.Duration) []registry.Por
 }
 
 // Changed reports whether any port state differs between old and new.
-func Changed(old, new []registry.PortStatus) bool {
+func Changed(old, new []registry.Service) bool {
 	if len(old) != len(new) {
 		return true
 	}

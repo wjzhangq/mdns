@@ -58,8 +58,9 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 		return nil, err
 	}
 	type inst struct {
-		entry registry.Entry
-		host  string
+		entry  registry.Entry
+		host   string
+		hasSvc bool
 	}
 	byInst := map[string]*inst{}
 	for _, r := range recs {
@@ -98,7 +99,14 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 			case "domain":
 				i.entry.Domain = v
 			case "ports":
-				i.entry.Ports = parsePortsCompact(v)
+				if !i.hasSvc {
+					i.entry.Services = parsePortsCompact(v)
+				}
+			case "svc":
+				if services := parseServicesCompact(v); len(services) > 0 {
+					i.entry.Services = services
+					i.hasSvc = true
+				}
 			case "ver":
 				if n, err := strconv.ParseUint(v, 10, 64); err == nil {
 					i.entry.Seq = n
@@ -135,22 +143,108 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 	return out, nil
 }
 
-func parsePortsCompact(s string) []registry.PortStatus {
-	var out []registry.PortStatus
+func parsePortsCompact(s string) []registry.Service {
+	var out []registry.Service
 	for _, item := range strings.Split(s, ",") {
 		parts := strings.Split(item, ":")
 		if len(parts) != 2 {
 			continue
 		}
 		n, err := strconv.Atoi(parts[0])
-		if err != nil {
+		if err != nil || n <= 0 || n > 65535 {
 			continue
 		}
 		state := "closed"
 		if parts[1] == "o" {
 			state = "open"
 		}
-		out = append(out, registry.PortStatus{Port: uint16(n), State: state})
+		out = append(out, registry.Service{Port: uint16(n), State: state})
+	}
+	return out
+}
+
+// parseServicesCompact parses TXT form "8080:openai-compatible+http:o,5173:video:c".
+func parseServicesCompact(s string) []registry.Service {
+	var out []registry.Service
+	for _, item := range strings.Split(s, ",") {
+		parts := strings.Split(item, ":")
+		if len(parts) != 3 {
+			continue
+		}
+		n, err := strconv.Atoi(parts[0])
+		if err != nil || n <= 0 || n > 65535 {
+			continue
+		}
+		state := "closed"
+		if parts[2] == "o" {
+			state = "open"
+		}
+		var types []string
+		for _, t := range strings.Split(parts[1], "+") {
+			if t != "" {
+				types = append(types, t)
+			}
+		}
+		out = append(out, registry.Service{Port: uint16(n), Types: types, State: state})
+	}
+	return out
+}
+
+// FilterOptions narrows a registry listing for service discovery.
+type FilterOptions struct {
+	Types    []string // match services carrying any of these types
+	OnlyOpen bool     // keep only open ports
+	Domain   string   // exact, case-insensitive domain match
+}
+
+// FilterEntries applies service-discovery filters. When Types or OnlyOpen is
+// set, services that do not match are removed and hosts without matching
+// services are dropped; with Types set, each kept service's Types are narrowed
+// to the matched ones.
+func FilterEntries(entries []registry.Entry, f FilterOptions) []registry.Entry {
+	want := map[string]bool{}
+	for _, t := range f.Types {
+		for _, part := range strings.Split(t, ",") {
+			if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
+				want[p] = true
+			}
+		}
+	}
+	domain := strings.ToLower(strings.TrimSpace(f.Domain))
+	narrow := len(want) > 0 || f.OnlyOpen
+	var out []registry.Entry
+	for _, e := range entries {
+		if domain != "" && strings.ToLower(e.Domain) != domain {
+			continue
+		}
+		if !narrow {
+			out = append(out, e.Clone())
+			continue
+		}
+		kept := e.Clone()
+		kept.Services = nil
+		for _, svc := range e.Services {
+			if f.OnlyOpen && svc.State != "open" {
+				continue
+			}
+			c := svc
+			if len(want) > 0 {
+				c.Types = nil
+				for _, t := range svc.Types {
+					if want[strings.ToLower(t)] {
+						c.Types = append(c.Types, t)
+					}
+				}
+				if len(c.Types) == 0 {
+					continue
+				}
+			}
+			kept.Services = append(kept.Services, c)
+		}
+		if len(kept.Services) == 0 {
+			continue
+		}
+		out = append(out, kept)
 	}
 	return out
 }

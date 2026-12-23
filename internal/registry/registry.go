@@ -8,32 +8,38 @@ import (
 	"time"
 )
 
-// PortStatus is the probed state of one configured TCP service port.
-type PortStatus struct {
+// Service is one configured TCP service port with optional service types and
+// its probed state.
+type Service struct {
 	Port      uint16    `json:"port"`
+	Types     []string  `json:"types,omitempty"`
 	State     string    `json:"state"` // "open" | "closed"
 	CheckedAt time.Time `json:"checked_at"`
 }
 
 // Entry is one published host in the registry.
 type Entry struct {
-	Origin      string       `json:"origin"`
-	Hostname    string       `json:"hostname"`
-	OSHostname  string       `json:"os_hostname"`
-	IPs         []net.IP     `json:"ips"`
-	Domain      string       `json:"domain,omitempty"`
-	DisplayName string       `json:"display_name,omitempty"`
-	Ports       []PortStatus `json:"ports,omitempty"`
-	Seq         uint64       `json:"seq"`
-	UpdatedAt   time.Time    `json:"updated_at"`
-	ExpiresAt   time.Time    `json:"expires_at,omitempty"`
+	Origin      string    `json:"origin"`
+	Hostname    string    `json:"hostname"`
+	OSHostname  string    `json:"os_hostname"`
+	IPs         []net.IP  `json:"ips"`
+	Domain      string    `json:"domain,omitempty"`
+	DisplayName string    `json:"display_name,omitempty"`
+	Services    []Service `json:"services,omitempty"`
+	Seq         uint64    `json:"seq"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	ExpiresAt   time.Time `json:"expires_at,omitempty"`
 }
 
 // Clone returns a deep copy safe for concurrent use.
 func (e Entry) Clone() Entry {
 	c := e
 	c.IPs = append([]net.IP(nil), e.IPs...)
-	c.Ports = append([]PortStatus(nil), e.Ports...)
+	c.Services = make([]Service, len(e.Services))
+	for i, svc := range e.Services {
+		svc.Types = append([]string(nil), svc.Types...)
+		c.Services[i] = svc
+	}
 	return c
 }
 
@@ -74,8 +80,8 @@ func (r *Registry) SetLocal(e Entry, now time.Time) Entry {
 		if len(e.IPs) == 0 {
 			e.IPs = prev.IPs
 		}
-		if len(e.Ports) == 0 {
-			e.Ports = prev.Ports
+		if len(e.Services) == 0 {
+			e.Services = prev.Services
 		}
 	} else if e.Seq == 0 {
 		e.Seq = 1

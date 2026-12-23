@@ -2,10 +2,10 @@
 
 纯 Go 实现的局域网 mDNS 主机名注册与节点发现工具，**不依赖 CGO**（`CGO_ENABLED=0` 即可交叉编译）。
 
-- **服务节点**：每台提供服务的机器运行 `mdnsd <主机名> [端口...]`，把 `<主机名>.local` 发布到 mDNS，系统自带解析器可直接解析（无需改 hosts、无需本地 DNS 代理）。
-- **节点互相同步**：各节点在独立的组播通道上同步注册表，新设备一次请求即可枚举全网已注册主机、原始主机名、别名和 TCP 端口状态。
-- **消费节点**：不带主机名的 `mdnsd` 只在本机内存中缓存注册表，不对外发布、不响应查询。
-- **客户端**：`mdns-cli` 提供 `list` / `query` / `doctor`，可查看主机、IP、端口状态，并对比系统解析与客户端解析结果。
+- **服务节点**：`mdnsd serve` 把主机名发布到 mDNS，并在独立的组播通道上同步注册表；端口可标注服务类型（如 `openai-compatible`、`video`），供服务发现。
+- **节点互相同步**：各节点同步注册表，一次查询即可枚举全网已注册主机、原始主机名、别名、端口、服务类型和 TCP 端口状态。
+- **消费节点**：`mdnsd consume` 只在本机内存中缓存注册表，不对外发布、不响应查询。
+- **客户端**：`mdns-cli` 提供 `list` / `query` / `doctor`，`list` 直接列出域名、端口、服务类型与端口是否打开，并支持按服务类型筛选。
 
 完整设计见 [plan.md](plan.md)，协议与跨平台代码布局见 [docs/design.md](docs/design.md)。
 
@@ -22,32 +22,101 @@
 
 ## 使用
 
+### 服务节点
+
 ```bash
-# 服务节点：发布 dev-01.local，对外 TCP 端口 8080、3000
-mdnsd dev-01 8080,3000 --name "构建机01" --domain dev-01.corp
+# 主机名缺省取本机 hostname（规整为合法 DNS label），自动选网卡
+mdnsd serve --service 8080:openai-compatible
 
-# 消费节点：仅在内存缓存注册表，不被发现
-mdnsd
+# 指定物理网卡与网卡地址，缩小发布/访问范围
+mdnsd serve --iface en0 --ip 192.168.1.20 \
+  --service 8080:openai-compatible --service 5173:video
 
-# 安装为系统服务（Linux 需 sudo；Windows 需管理员；macOS 为用户级 LaunchAgent）
-mdnsd service install -- dev-01 8080,3000 --name "构建机01" --domain dev-01.corp
-mdnsd service uninstall
-
-# 客户端
-mdns-cli list
-mdns-cli query dev-01              # 也支持 dev-01.corp / 显示名称 / 原始主机名
-mdns-cli query dev-01 --verify-ports
-mdns-cli doctor
-mdns-cli list --json
+# 显式指定主机名、域名；同一端口可标注多个服务类型
+mdnsd serve --host dev-01 --domain dev-01.corp --name "构建机01" \
+  --service 22:ssh --service 8080:http,openai-compatible
 ```
 
-常用参数：`--name`、`--domain`、`--ip`、`--iface`、`--sync-interval`（默认 30s）、`--port-check`（默认 15s）、`--group`、`--state-dir`。无配置文件，全部通过命令行传入。
+### 消费节点
+
+```bash
+mdnsd consume                 # 自动选网卡，仅在内存缓存注册表
+mdnsd consume --iface en0     # 指定网卡
+```
+
+### 安装为系统服务
+
+```bash
+# Linux 需 sudo；Windows 需管理员；macOS 为用户级 LaunchAgent
+mdnsd service install -- serve --iface en0 --ip 192.168.1.20 \
+  --service 8080:openai-compatible --service 5173:video
+mdnsd service uninstall
+```
+
+### 客户端与简单服务发现
+
+```bash
+mdns-cli list                        # 域名、端口、服务类型、端口是否打开
+mdns-cli list --type video --open    # 只看开放的视频服务
+mdns-cli list --domain dev-01.corp   # 按域名筛选
+mdns-cli list --json                 # 结构化输出
+mdns-cli query dev-01                # 也支持 dev-01.corp / 显示名称 / 原始主机名
+mdns-cli query dev-01 --verify-ports # 从本机实际拨号复核
+mdns-cli doctor
+```
+
+`mdns-cli list` 每个「主机 × 服务类型」占一行：
+
+| 列 | 说明 |
+|---|---|
+| `HOSTNAME(.local)` | mDNS 域名。主机名冲突时自动追加 `-2`、`-3` 后缀 |
+| `DOMAIN` | `--domain` 设置的域名，未设置为 `-` |
+| `PORT` | 服务 TCP 端口 |
+| `SERVICE` | 服务类型，未标注为 `-` |
+| `STATE` | `open` / `closed`（端口是否打开） |
+| `IP` | 对外发布的地址 |
+
+筛选参数 `--type`（可重复或用逗号分隔多个类型）、`--open`、`--domain` 可与 `--json` 组合使用。
+
+## mdnsd serve 参数
+
+| 参数 | 说明 |
+|---|---|
+| `--host <label>` | 主机名标签，可选；缺省取 `os.Hostname()`，转小写、非法字符替换为 `-`、去掉首尾 `-`、截断到 63 字符。规整后为空时报错，需显式指定 |
+| `--iface <name>` | 物理网卡，可重复或逗号分隔；缺省自动筛选承载默认路由的网卡并排除 docker、veth、bridge、utun、tailscale 等虚拟网卡。显式指定时允许非白名单接口，但仍须 up 且有可用地址 |
+| `--ip <addr>` | 只发布这些网卡地址，可重复；必须属于所选网卡（只给 `--ip` 时自动选择拥有该地址的网卡）。缺省发布所选网卡全部可用地址 |
+| `--service <spec>` | 可重复：`<port>[:<type>[,<type>...]]`，例如 `8080:openai-compatible`、`8080:http,openai-compatible`、`22`（无类型） |
+| `--name` | 显示名称 |
+| `--domain` | 域名 |
+| `--sync-interval` | 同步周期，默认 30s |
+| `--port-check` | 端口探测周期，默认 15s |
+| `--group` / `--mdns-port` / `--sync-port` | 组播组与端口，一般无需修改 |
+| `--state-dir` | 状态目录（节点 origin 持久化） |
+
+服务类型约定：
+
+- 小写字母、数字开头，可含 `.` `_` `-`，最长 32 字符；不设封闭枚举。
+- 推荐值：`http`、`https`、`ssh`、`openai-compatible`、`video`、`rtsp` 等。
+- 同一端口可挂多个类型，共用一个端口开关状态。
 
 说明：
 
-- 只支持 TCP 端口探测；仅监听 `127.0.0.1` 的端口记为 `closed`，必须能从对外 IP 连上才算 `open`。
-- 自动筛选承载默认路由的物理/无线网卡，屏蔽 docker、veth、bridge、utun、tailscale 等虚拟网卡；可用 `--iface` 显式指定。
-- 主机名冲突时自动追加 `-2`、`-3` 后缀。
+- 只支持 TCP 端口；探测范围为实际发布的 IP（`--ip` 收窄后只拨这些地址）。
+- 仅监听 `127.0.0.1` 的端口记为 `closed`，必须能从对外 IP 连上才算 `open`。
+- 无配置文件，全部通过命令行传入。
+
+## 从旧语法迁移
+
+旧的位置参数语法已移除，改为显式子命令：
+
+| 旧写法 | 新写法 |
+|---|---|
+| `mdnsd dev-01 8080,3000 --name "构建机01"` | `mdnsd serve --host dev-01 --service 8080 --service 3000 --name "构建机01"` |
+| `mdnsd dev-01 8080 --domain dev-01.corp` | `mdnsd serve --host dev-01 --service 8080 --domain dev-01.corp` |
+| `mdnsd`（消费模式） | `mdnsd consume` |
+| `mdnsd service install -- dev-01 8080` | `mdnsd service install -- serve --host dev-01 --service 8080` |
+
+不指定 `--host` 时主机名取本机 hostname。
 
 ## 构建
 
@@ -80,15 +149,15 @@ git push origin v1.0.0
 ## 目录结构
 
 ```
-cmd/mdnsd/       守护进程：服务模式 / 消费模式 / 服务安装
+cmd/mdnsd/       守护进程：serve / consume / 服务安装
 cmd/mdns-cli/    客户端：list / query / doctor
-internal/config/ 命令行参数解析
+internal/config/ 命令行参数解析、主机名规整、服务类型校验
 internal/registry/ 注册表数据模型与合并、过期
 internal/mdns/   纯 Go mDNS 报文、responder、querier
 internal/sync/   节点同步通道（Announce / Snapshot / Bye）
 internal/ports/  TCP 端口探测
-internal/client/ 客户端查询逻辑
-internal/platform/ 网卡筛选、默认路由、解析提示（按 OS 分文件）
+internal/client/ 客户端查询逻辑、服务类型筛选
+internal/platform/ 网卡筛选、默认路由、按地址选网卡、解析提示（按 OS 分文件）
 internal/netutil/  socket 复用与组播出口（按 OS 分文件）
 internal/service/  系统服务安装（按 OS 分文件）
 docs/design.md   协议与记录格式
@@ -107,5 +176,7 @@ docs/design.md   协议与记录格式
 ## 注意
 
 - mDNS 与同步协议默认信任局域网，同网段可伪造记录；v1 不做认证。
+- 公网/防火墙后无法从本机验证真实可达性：`open` 表示本机发布地址上可连，真实外部可达性请用 `mdns-cli query --verify-ports` 从其他节点复核。
+- 混跑旧版本节点时，旧节点转发快照可能丢弃服务类型字段，建议全网使用同一版本。
 - 公用网络下的 Windows 可能禁用 mDNS 解析：切换为专用网络，或设置注册表 `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\EnableMulticast=1`。
 - 组播需二层可达；Wi-Fi 客户端隔离或交换机 IGMP snooping 会阻断发现，可用 `mdns-cli doctor` 排查。
