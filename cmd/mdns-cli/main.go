@@ -38,6 +38,7 @@ type cliFlags struct {
 	types      multiFlag
 	open       bool
 	domain     string
+	peers      multiFlag
 }
 
 type multiFlag []string
@@ -71,6 +72,7 @@ func main() {
 	fs.Var(&f.types, "type", "filter by service type (repeatable or comma separated)")
 	fs.BoolVar(&f.open, "open", false, "only show open services")
 	fs.StringVar(&f.domain, "domain", "", "filter by domain")
+	fs.Var(&f.peers, "peer", "also ask this sync node on another subnet, host[:port] (repeatable or comma separated)")
 	_ = fs.Parse(reorderArgs(os.Args[2:]))
 
 	opt, err := buildOptions(f)
@@ -145,12 +147,21 @@ func buildOptions(f cliFlags) (client.Options, error) {
 		}
 		ifi = ni
 	}
+	var peers []string
+	for _, p := range f.peers {
+		for _, s := range strings.Split(p, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				peers = append(peers, s)
+			}
+		}
+	}
 	return client.Options{
 		Iface:    ifi,
 		Group:    f.group,
 		MdnsPort: f.mdnsPort,
 		SyncPort: f.syncPort,
 		Timeout:  f.timeout,
+		Peers:    peers,
 	}, nil
 }
 
@@ -487,10 +498,12 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 	}
 
 	fmt.Println("Multicast self-check:")
+	selfOK := false
 	for _, ifc := range ifaces {
 		if err := platform.MulticastSelfCheck(&ifc.Net, opt.Group); err != nil {
 			fmt.Printf("  %-16s FAIL: %v\n", ifc.Net.Name, err)
 		} else {
+			selfOK = true
 			fmt.Printf("  %-16s ok\n", ifc.Net.Name)
 		}
 	}
@@ -513,6 +526,11 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 		return
 	}
 	fmt.Printf("Registry snapshot: %d node(s)\n", len(entries))
+	if len(entries) == 0 && selfOK {
+		for _, l := range noNodesHint(len(opt.Peers) > 0) {
+			fmt.Println(l)
+		}
+	}
 	var conflicted []string
 	for _, e := range entries {
 		fqdn := e.Hostname + ".local"
@@ -536,7 +554,33 @@ func describeDaemon(info status.Info) string {
 	if info.Hostname != "" {
 		s += " " + info.Hostname + ".local"
 	}
-	return fmt.Sprintf("%s (pid %d, up %s, %d host(s) cached)", s, info.PID, formatUptime(info.StartedAt, time.Now()), info.Hosts)
+	s = fmt.Sprintf("%s (pid %d, up %s, %d host(s) cached)", s, info.PID, formatUptime(info.StartedAt, time.Now()), info.Hosts)
+	if len(info.Peers) > 0 {
+		s += ", peers " + strings.Join(info.Peers, ",")
+	}
+	if len(info.Proxied) > 0 {
+		s += fmt.Sprintf(", proxying %d host(s)", len(info.Proxied))
+	}
+	return s
+}
+
+// noNodesHint explains the usual cause when multicast works locally but no
+// node answers: the network does not forward multicast between hosts.
+func noNodesHint(withPeers bool) []string {
+	if withPeers {
+		return []string{
+			"Hint: multicast works on this host but neither the link nor the --peer nodes answered.",
+			"  Check that each peer runs `mdnsd serve`, is reachable over UDP on the sync port, and that no NAT sits in between.",
+		}
+	}
+	return []string{
+		"Hint: multicast works on this host but no node answered. Common causes:",
+		"  - Wi-Fi AP/client isolation (guest networks) blocks traffic between clients",
+		"  - IGMP snooping without an IGMP querier drops multicast after a few minutes",
+		"  - the nodes are on another subnet/VLAN/VPN, which multicast does not cross",
+		"  For other subnets, point at a serve node directly: mdns-cli list --peer <host>[:port],",
+		"  or run `mdnsd consume --peer <host> [--proxy-publish]` on this link.",
+	}
 }
 
 func formatUptime(started, now time.Time) string {

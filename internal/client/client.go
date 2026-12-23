@@ -20,6 +20,7 @@ type Options struct {
 	MdnsPort int
 	SyncPort int
 	Timeout  time.Duration
+	Peers    []string // extra sync nodes on other subnets ("host[:port]")
 }
 
 // Fetch returns the aggregated registry, preferring the sync snapshot channel
@@ -28,7 +29,7 @@ func Fetch(opt Options) ([]registry.Entry, error) {
 	if opt.Timeout <= 0 {
 		opt.Timeout = 1500 * time.Millisecond
 	}
-	entries, err := sync.RequestSnapshot(opt.Iface, opt.Group, opt.SyncPort, opt.Timeout)
+	entries, err := sync.RequestSnapshotWithPeers(opt.Iface, opt.Group, opt.SyncPort, opt.Peers, opt.Timeout)
 	if err == nil && len(entries) > 0 {
 		return entries, nil
 	}

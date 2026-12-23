@@ -27,6 +27,11 @@ type Node struct {
 	done       chan struct{}
 	once       sync.Once
 	senders    sync.WaitGroup // announce goroutines; drained before bye
+
+	peerConn *net.UDPConn
+	peers    []string
+	peerPort int
+	peerWG   sync.WaitGroup
 }
 
 // NewNode starts the sync loop. If respond is false the node is a consumer:
@@ -103,12 +108,32 @@ func (n *Node) Close() {
 			e := n.local
 			n.mu.Unlock()
 			if e.Hostname != "" {
-				_ = n.tr.SendMulticast(Message{Type: TypeBye, Origin: n.Origin})
+				n.send(Message{Type: TypeBye, Origin: n.Origin})
 			}
 		}
+		n.mu.Lock()
+		pc := n.peerConn
+		n.mu.Unlock()
+		if pc != nil {
+			pc.Close()
+		}
+		n.peerWG.Wait()
 		n.tr.Close()
 		<-n.done
 	})
+}
+
+// send multicasts m on the link and pushes it to configured peers.
+func (n *Node) send(m Message) {
+	_ = n.tr.SendMulticast(m)
+	n.sendPeers(m)
+}
+
+// Peers returns the configured peers.
+func (n *Node) Peers() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.peers...)
 }
 
 func (n *Node) announceLoop() {
@@ -137,7 +162,7 @@ func (n *Node) refreshAndAnnounce() {
 	if !n.Reg.Refresh(n.Origin, now) {
 		n.Reg.Apply(e, now)
 	}
-	_ = n.tr.SendMulticast(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
+	n.send(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
 }
 
 func (n *Node) announceBurst() {
@@ -161,7 +186,7 @@ func (n *Node) announceBurst() {
 		if i == 0 {
 			n.Reg.Apply(e, time.Now())
 		}
-		_ = n.tr.SendMulticast(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
+		n.send(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
 	}
 }
 

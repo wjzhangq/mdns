@@ -20,6 +20,7 @@ import (
 	"github.com/wjzhangq/mdns/internal/mdns"
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/ports"
+	"github.com/wjzhangq/mdns/internal/proxy"
 	"github.com/wjzhangq/mdns/internal/refresh"
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/service"
@@ -74,12 +75,42 @@ func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Regis
 		nodes = append(nodes, peersync.NewNode(origin, reg, tr, false, cfg.SyncInterval, ttl))
 	}
 	logf("consumer mode: listening on %d interface(s), not publishing", len(nodes))
-
-	st := startStatus(cfg, func() status.Info {
-		return status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts()}
-	})
+	if err := nodes[0].StartPeers(cfg.Peers, cfg.SyncPort); err != nil {
+		fatal(err)
+	}
+	if len(cfg.Peers) > 0 {
+		logf("pulling registries from peers: %s", strings.Join(cfg.Peers, ","))
+	}
 
 	stop := make(chan struct{})
+	var proxyPub *proxy.Publisher
+	proxyDone := make(chan struct{})
+	if cfg.ProxyPublish {
+		netIfaces := make([]*net.Interface, len(ifaces))
+		for i := range ifaces {
+			netIfaces[i] = &ifaces[i].Net
+		}
+		proxyPub = proxy.New(proxy.Config{
+			Registry: reg, Ifaces: netIfaces, Group: cfg.Group,
+			MdnsPort: cfg.MdnsPort, SyncPort: cfg.SyncPort, Origin: origin, Logf: logf,
+		})
+		go func() {
+			defer close(proxyDone)
+			proxyPub.Run(stop)
+		}()
+		logf("proxy-publish: hosts learned from peers on other subnets are published on this link")
+	} else {
+		close(proxyDone)
+	}
+
+	st := startStatus(cfg, func() status.Info {
+		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers}
+		if proxyPub != nil {
+			info.Proxied = proxyPub.Hostnames()
+		}
+		return info
+	})
+
 	refresher := refresh.New(refresh.Config{
 		Registry: reg,
 		Send: func(fqdns []string) error {
@@ -102,6 +133,7 @@ func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Regis
 	<-sig
 	close(stop)
 	<-done
+	<-proxyDone
 	if st != nil {
 		st.Close()
 	}
@@ -156,6 +188,13 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 		fatal(err)
 	}
 	node := peersync.NewNode(origin, reg, tr, true, cfg.SyncInterval, ttl)
+	if err := node.StartPeers(cfg.Peers, cfg.SyncPort); err != nil {
+		closeResponders(responders)
+		fatal(err)
+	}
+	if len(cfg.Peers) > 0 {
+		logf("exchanging registries with peers: %s", strings.Join(cfg.Peers, ","))
+	}
 	entry = node.SetLocal(entry, time.Now())
 
 	rt := &serviceRuntime{
@@ -175,7 +214,7 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 	logf("service mode: %s.local (os=%s, services=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Services), len(ifaces))
 	started := entry.StartedAt
 	st := startStatus(cfg, func() status.Info {
-		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts()}
+		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers}
 	})
 	if st != nil {
 		defer st.Close()

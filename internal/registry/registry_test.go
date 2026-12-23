@@ -176,6 +176,28 @@ func TestRestartedOriginReplacesStaleEntry(t *testing.T) {
 	}
 }
 
+func TestRelayedAgeBoundsLifetime(t *testing.T) {
+	r := New(90 * time.Second)
+	now := time.Now()
+	if r.Apply(Entry{Origin: "o1", Hostname: "dead", Seq: 1, AgeMs: 90_000}, now) {
+		t.Fatal("an entry not heard for a full TTL must be rejected")
+	}
+	r.Apply(Entry{Origin: "o1", Hostname: "dev", Seq: 1, AgeMs: 60_000}, now)
+	// A relay that heard the origin even longer ago must not extend it.
+	if r.Touch(Entry{Origin: "o1", Hostname: "dev", Seq: 1, AgeMs: 70_000}, now.Add(time.Second)) {
+		t.Fatal("older relayed sighting must not refresh")
+	}
+	r.Expire(now.Add(31 * time.Second))
+	if len(r.List()) != 0 {
+		t.Fatalf("relayed entry should expire 90s after it was last heard: %+v", r.List())
+	}
+
+	r.Apply(Entry{Origin: "o2", Hostname: "live", Seq: 1}, now)
+	if got := r.List()[0].AgeMs; got != 0 && got > 1000 {
+		t.Fatalf("fresh entry age = %dms", got)
+	}
+}
+
 func TestApplyIgnoresWireConflict(t *testing.T) {
 	r := New(time.Minute)
 	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 1, Conflict: &Conflict{Reason: ConflictDuplicate}}, time.Now())

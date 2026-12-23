@@ -31,9 +31,15 @@ type Entry struct {
 	StartedAt   time.Time `json:"started_at"` // daemon start; changes only on restart
 	UpdatedAt   time.Time `json:"updated_at"`
 	ExpiresAt   time.Time `json:"expires_at,omitempty"`
+	// AgeMs is how long ago the serving registry last heard the origin itself
+	// announce this entry. Receivers expire relayed entries relative to it, so
+	// peers pulling snapshots from each other cannot keep a dead host alive.
+	AgeMs int64 `json:"age_ms,omitempty"`
 	// Conflict is computed by the registry that serves the entry; it is never
 	// trusted from the wire by another registry.
 	Conflict *Conflict `json:"conflict,omitempty"`
+
+	heardAt time.Time
 }
 
 // Clone returns a deep copy safe for concurrent use.
@@ -107,6 +113,7 @@ func (r *Registry) SetLocal(e Entry, now time.Time) Entry {
 	}
 	e.UpdatedAt = now
 	e.ExpiresAt = now.Add(r.ttl)
+	e.heardAt = now
 	r.entries[e.Hostname] = e.Clone()
 	cb := r.onLocal
 	r.mu.Unlock()
@@ -121,7 +128,13 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	if e.Hostname == "" || e.Origin == "" {
 		return false
 	}
+	heard, alive := r.heardAt(e, now)
+	if !alive {
+		return false
+	}
 	e.Conflict = nil
+	e.AgeMs = 0
+	e.heardAt = heard
 	r.mu.Lock()
 	cur, ok := r.entries[e.Hostname]
 	r.recordClaimLocked(e, now)
@@ -136,7 +149,7 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 		accepted = !(e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin))
 	}
 	if accepted {
-		e.ExpiresAt = now.Add(r.ttl)
+		e.ExpiresAt = heard.Add(r.ttl)
 		r.entries[e.Hostname] = e.Clone()
 	}
 	newly := r.newConflictLocked(e.Hostname, now)
@@ -158,15 +171,36 @@ func restartedAfter(e, cur Entry) bool {
 // seq), so periodic re-announcements keep remote entries alive. It reports
 // whether an entry was refreshed.
 func (r *Registry) Touch(e Entry, now time.Time) bool {
+	heard, alive := r.heardAt(e, now)
+	if !alive {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cur, ok := r.entries[e.Hostname]
 	if !ok || cur.Origin != e.Origin || cur.Seq != e.Seq {
 		return false
 	}
-	cur.ExpiresAt = now.Add(r.ttl)
+	if !heard.After(cur.heardAt) {
+		return false
+	}
+	cur.heardAt = heard
+	cur.ExpiresAt = heard.Add(r.ttl)
 	r.entries[e.Hostname] = cur
 	return true
+}
+
+// heardAt converts e's relayed age into the time its origin was last heard,
+// reporting false when that is already a full TTL ago.
+func (r *Registry) heardAt(e Entry, now time.Time) (time.Time, bool) {
+	age := time.Duration(e.AgeMs) * time.Millisecond
+	if age < 0 {
+		age = 0
+	}
+	if age >= r.ttl {
+		return time.Time{}, false
+	}
+	return now.Add(-age), true
 }
 
 // Refresh extends the TTL of all entries owned by origin without changing
@@ -180,6 +214,7 @@ func (r *Registry) Refresh(origin string, now time.Time) bool {
 			continue
 		}
 		e.ExpiresAt = now.Add(r.ttl)
+		e.heardAt = now
 		r.entries[k] = e
 		refreshed = true
 	}
@@ -224,6 +259,9 @@ func (r *Registry) List() []Entry {
 	for _, e := range r.entries {
 		c := e.Clone()
 		c.Conflict = r.conflictLocked(e.Hostname, now)
+		if !e.heardAt.IsZero() && now.After(e.heardAt) {
+			c.AgeMs = now.Sub(e.heardAt).Milliseconds()
+		}
 		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
