@@ -134,7 +134,8 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 		IPs:         ips,
 		Domain:      cfg.Domain,
 		DisplayName: cfg.Name,
-		Services:    servicesFor(cfg, ports.ProbeAll(cfg.Ports(), ips, ports.DefaultTimeout)),
+		Services:    withChangeTimes(nil, servicesFor(cfg, ports.ProbeAll(cfg.Ports(), ips, ports.DefaultTimeout))),
+		StartedAt:   time.Now(),
 	}
 
 	if err := platform.MulticastSelfCheck(&ifaces[0].Net, cfg.Group); err != nil {
@@ -172,7 +173,7 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 		r.Update(txt)
 	}
 	logf("service mode: %s.local (os=%s, services=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Services), len(ifaces))
-	started := time.Now()
+	started := entry.StartedAt
 	st := startStatus(cfg, func() status.Info {
 		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts()}
 	})
@@ -259,7 +260,7 @@ func (s *serviceRuntime) portMonitor(stop <-chan struct{}) {
 				if !ports.Changed(e.Services, fresh) {
 					return false
 				}
-				e.Services = fresh
+				e.Services = withChangeTimes(e.Services, fresh)
 				return true
 			})
 			if changed {
@@ -459,6 +460,25 @@ func servicesFor(cfg config.Config, probed []registry.Service) []registry.Servic
 	for i, svc := range probed {
 		svc.Types = append([]string(nil), types[svc.Port]...)
 		out[i] = svc
+	}
+	return out
+}
+
+// withChangeTimes stamps ChangedAt on fresh probe results: a port keeps its
+// previous ChangedAt while its state is unchanged, otherwise the probe time.
+func withChangeTimes(prev, fresh []registry.Service) []registry.Service {
+	old := map[uint16]registry.Service{}
+	for _, s := range prev {
+		old[s.Port] = s
+	}
+	out := make([]registry.Service, len(fresh))
+	for i, s := range fresh {
+		if p, ok := old[s.Port]; ok && p.State == s.State && !p.ChangedAt.IsZero() {
+			s.ChangedAt = p.ChangedAt
+		} else {
+			s.ChangedAt = s.CheckedAt
+		}
+		out[i] = s
 	}
 	return out
 }

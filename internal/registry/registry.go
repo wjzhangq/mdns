@@ -15,6 +15,7 @@ type Service struct {
 	Types     []string  `json:"types,omitempty"`
 	State     string    `json:"state"` // "open" | "closed"
 	CheckedAt time.Time `json:"checked_at"`
+	ChangedAt time.Time `json:"changed_at"` // last open<->closed transition (or first probe)
 }
 
 // Entry is one published host in the registry.
@@ -27,6 +28,7 @@ type Entry struct {
 	DisplayName string    `json:"display_name,omitempty"`
 	Services    []Service `json:"services,omitempty"`
 	Seq         uint64    `json:"seq"`
+	StartedAt   time.Time `json:"started_at"` // daemon start; changes only on restart
 	UpdatedAt   time.Time `json:"updated_at"`
 	ExpiresAt   time.Time `json:"expires_at,omitempty"`
 	// Conflict is computed by the registry that serves the entry; it is never
@@ -123,12 +125,13 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	r.mu.Lock()
 	cur, ok := r.entries[e.Hostname]
 	r.recordClaimLocked(e, now)
-	if ok && cur.Origin == e.Origin && e.Seq > cur.Seq+SeqJumpThreshold {
+	restarted := ok && cur.Origin == e.Origin && restartedAfter(e, cur)
+	if ok && cur.Origin == e.Origin && !restarted && e.Seq > cur.Seq+SeqJumpThreshold {
 		r.seqJumps[e.Hostname] = now
 	}
 	accepted := true
 	if ok && cur.Origin == e.Origin {
-		accepted = e.Seq > cur.Seq
+		accepted = e.Seq > cur.Seq || restarted
 	} else if ok {
 		accepted = !(e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin))
 	}
@@ -143,6 +146,12 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 		cb(e.Hostname, *newly)
 	}
 	return accepted
+}
+
+// restartedAfter reports whether e comes from a later run of the same daemon;
+// its seq restarts from 1, so seq alone would reject it until cur expired.
+func restartedAfter(e, cur Entry) bool {
+	return !e.StartedAt.IsZero() && !cur.StartedAt.IsZero() && e.StartedAt.After(cur.StartedAt)
 }
 
 // Touch extends the TTL of the stored entry when e repeats it (same origin and

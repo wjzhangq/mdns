@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wjzhangq/mdns/internal/config"
 	"github.com/wjzhangq/mdns/internal/registry"
@@ -33,6 +34,29 @@ func TestCompactServicesUntyped(t *testing.T) {
 	got := compactServices([]registry.Service{{Port: 22, State: "open"}, {Port: 80, State: "closed"}})
 	if got != "22::o,80::c" {
 		t.Fatalf("compactServices = %q", got)
+	}
+}
+
+func TestWithChangeTimes(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(15 * time.Second)
+	first := withChangeTimes(nil, []registry.Service{{Port: 22, State: "open", CheckedAt: t0}, {Port: 80, State: "closed", CheckedAt: t0}})
+	if !first[0].ChangedAt.Equal(t0) || !first[1].ChangedAt.Equal(t0) {
+		t.Fatalf("first probe should stamp ChangedAt: %+v", first)
+	}
+	next := withChangeTimes(first, []registry.Service{{Port: 22, State: "open", CheckedAt: t1}, {Port: 80, State: "open", CheckedAt: t1}})
+	if !next[0].ChangedAt.Equal(t0) {
+		t.Fatalf("unchanged port must keep ChangedAt: %+v", next[0])
+	}
+	if !next[1].ChangedAt.Equal(t1) {
+		t.Fatalf("changed port must take the probe time: %+v", next[1])
+	}
+}
+
+func TestDescribeConflictMarksSelf(t *testing.T) {
+	msg := describeConflict("dev", registry.Conflict{Reason: registry.ConflictDuplicate, Claims: []registry.Claim{{Origin: "me"}, {Origin: "other"}}}, "me")
+	if !strings.Contains(msg, "me(self)") || !strings.Contains(msg, "another node is announcing this host's name") {
+		t.Fatalf("got %q", msg)
 	}
 }
 

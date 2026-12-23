@@ -210,7 +210,8 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 		for _, e := range m.Entries {
 			addClaims(claims, e, now)
 			cur, ok := merged[e.Hostname]
-			if !ok || e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin) {
+			restarted := ok && cur.Origin == e.Origin && !cur.StartedAt.IsZero() && e.StartedAt.After(cur.StartedAt)
+			if !ok || restarted || e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin) {
 				e.ExpiresAt = now.Add(90 * time.Second)
 				merged[e.Hostname] = e
 			}

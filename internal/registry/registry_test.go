@@ -156,6 +156,26 @@ func TestSeqJumpIsMarked(t *testing.T) {
 	}
 }
 
+func TestRestartedOriginReplacesStaleEntry(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now()
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 40, StartedAt: now.Add(-time.Hour)}, now)
+	if r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 1, StartedAt: now.Add(-time.Hour)}, now) {
+		t.Fatal("same run with lower seq must be rejected")
+	}
+	if !r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 1, StartedAt: now}, now) {
+		t.Fatal("a restarted daemon must replace its stale entry")
+	}
+	if got := r.List()[0]; got.Seq != 1 || got.Conflict != nil {
+		t.Fatalf("got %+v", got)
+	}
+	// A later jump within the new run is still flagged.
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 2 + SeqJumpThreshold, StartedAt: now}, now)
+	if c := r.List()[0].Conflict; c == nil || c.Reason != ConflictSeqJump {
+		t.Fatalf("expected seq-jump, got %+v", c)
+	}
+}
+
 func TestApplyIgnoresWireConflict(t *testing.T) {
 	r := New(time.Minute)
 	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 1, Conflict: &Conflict{Reason: ConflictDuplicate}}, time.Now())

@@ -207,15 +207,16 @@ func viewEntries(entries []registry.Entry, f cliFlags) []client.ListEntry {
 // column with the entry's own update timestamp.
 func printTable(w io.Writer, rows []client.ListEntry, withUpdated bool) {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	header := "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP"
+	header := "HOSTNAME(.local)\tDOMAIN\tPORT\tSERVICE\tSTATE\tIP\tUPTIME"
 	if withUpdated {
 		header += "\tUPDATED"
 	}
 	fmt.Fprintln(tw, header)
+	now := time.Now()
 	for _, r := range rows {
 		e := r.Entry
 		line := func(port, svcType, state string) {
-			cols := []string{e.Hostname + ".local", dash(e.Domain), port, dash(svcType), stateLabel(e, state), markedIPs(r)}
+			cols := []string{e.Hostname + ".local", dash(e.Domain), port, dash(svcType), stateLabel(e, state), markedIPs(r), formatUptime(e.StartedAt, now)}
 			if withUpdated {
 				cols = append(cols, formatTime(e.UpdatedAt))
 			}
@@ -312,9 +313,16 @@ func cmdMonitor(opt client.Options, f cliFlags) {
 		}
 		var changes []string
 		for _, ev := range u.Events {
-			if visible[ev.Entry.Hostname] {
-				changes = append(changes, ev.Kind+" "+ev.Entry.Hostname)
+			if !visible[ev.Entry.Hostname] {
+				continue
 			}
+			c := ev.Kind + " " + ev.Entry.Hostname
+			if ev.Prev != nil {
+				if d := client.DescribeChange(*ev.Prev, ev.Entry); len(d) > 0 {
+					c += " (" + strings.Join(d, ", ") + ")"
+				}
+			}
+			changes = append(changes, c)
 		}
 		if len(changes) == 0 {
 			changes = append(changes, "registry changed")
@@ -408,6 +416,7 @@ func printEntry(opt client.Options, r client.ListEntry, f cliFlags, refresh *cli
 		fmt.Printf("Reachability:    %s\n", strings.Join(parts, ", "))
 	}
 	fmt.Printf("Origin:          %s\n", e.Origin)
+	fmt.Printf("Started:         %s (up %s)\n", formatTime(e.StartedAt), formatUptime(e.StartedAt, time.Now()))
 	fmt.Printf("Updated:         %s\n", formatTime(e.UpdatedAt))
 	if e.Conflict != nil {
 		fmt.Printf("Conflict:        %s (marked only; the entry above is the current merge winner)\n", e.Conflict.Reason)
@@ -444,8 +453,8 @@ func printEntry(opt client.Options, r client.ListEntry, f cliFlags, refresh *cli
 			verified := client.VerifyPort(e.IPs, svc.Port, 500*time.Millisecond)
 			state = fmt.Sprintf("%s (verified: %v)", state, verified)
 		}
-		fmt.Printf("  - tcp/%-5d %-28s %-6s checked %s\n",
-			svc.Port, dash(strings.Join(svc.Types, ", ")), state, formatTime(svc.CheckedAt))
+		fmt.Printf("  - tcp/%-5d %-28s %-6s checked %s, %s since %s\n",
+			svc.Port, dash(strings.Join(svc.Types, ", ")), state, formatTime(svc.CheckedAt), svc.State, formatTime(svc.ChangedAt))
 	}
 }
 
