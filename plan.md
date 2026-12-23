@@ -235,7 +235,7 @@ docs/design.md               协议与记录格式说明
 
 ## 9. 风险与边界
 
-- **组播可达性**：Wi-Fi 客户端隔离、交换机 IGMP snooping 会阻断发现；`doctor` 给出网络诊断提示。
+- **组播可达性**：Wi-Fi 客户端隔离、交换机 IGMP snooping 会阻断发现；`doctor` 给出网络诊断提示。跨网段用 `--peer` 单播同步，需要系统解析时在本网段跑 `consume --peer --proxy-publish`（见 README「跨网段」）。
 - **Windows 网络配置文件**：公用网络下系统 mDNS 解析可能被禁用，需改为专用网络或注册表开关；运行 daemon/客户端本身不需要管理员（5353/5354 非特权端口）。
 - **安全**：mDNS/同步默认信任局域网；v1 不做认证，后续可加同步通道 HMAC。
 - **与系统 responder 共存**：macOS `mDNSResponder`、Windows DNS Client 也占用 5353；实测冲突则 macOS 切 DNSSD 后端。
@@ -264,3 +264,12 @@ docs/design.md               协议与记录格式说明
 - [x] M4-2 `internal/service`：systemd / launchd / Windows Service 安装卸载
 - [x] M4-3 `mdns-cli doctor` 全平台检查项
 - [x] M4-4 `docs/design.md` 与三平台实测验收
+
+### M5 产品改进
+- [x] M5-1 消费模式刷新本机系统 mDNS 缓存（新增/变化立即查询，60s 续期，每秒最多 32 个），本机回环状态端点
+- [x] M5-2 主机名冲突（`duplicate-hostname`）与 `seq-jump` 只做标记：list/query/doctor/日志展示，不改合并规则
+- [x] M5-3 `mdnsd service status|restart|logs` 三平台、`--log-file`、消费模式可装为服务
+- [x] M5-4 `mdns-cli list` 多 IP 本机可达性确认（`*` / `?` 标记、可达优先、`--no-verify`）
+- [x] M5-5 跨网段：`--peer` 单播拉取/推送，`consume --proxy-publish` 代理发布，`doctor` 无节点提示，`age_ms` 防止互相转发续命
+- [x] M5-6 `started_at` / `changed_at`：`UPTIME` 列、重启识别、monitor 变化说明
+- [x] M5-7 同步修复：相同 `seq` 的 announce 续期 TTL；`bye` 在进行中的 announce 之后发送
