@@ -31,8 +31,7 @@ func ListenReuseUDP(port int) (*net.UDPConn, error) {
 
 // SetMulticastInterface selects the outgoing interface.
 func SetMulticastInterface(conn *net.UDPConn, iface *net.Interface) error {
-	v4 := InterfaceIPv4(iface)
-	if v4 == nil {
+	if iface == nil {
 		return nil
 	}
 	raw, err := conn.SyscallConn()
@@ -41,8 +40,10 @@ func SetMulticastInterface(conn *net.UDPConn, iface *net.Interface) error {
 	}
 	var serr error
 	if err := raw.Control(func(fd uintptr) {
-		var addr [4]byte
-		copy(addr[:], v4)
+		// 0.x.x.x means interface index x. Unlike an address, the index stays
+		// valid when DHCP hands out a new address.
+		i := iface.Index
+		addr := [4]byte{0, byte(i >> 16), byte(i >> 8), byte(i)}
 		serr = syscall.Setsockopt(syscall.Handle(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, &addr[0], 4)
 	}); err != nil {
 		return err
@@ -80,4 +81,22 @@ func ListenGroup(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, error) 
 // address, so unlike on Unix it also receives unicast.
 func ListenGroupOnly(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, error) {
 	return ListenGroup(iface, addr)
+}
+
+// RejoinGroup restores the membership of a socket from ListenGroup if iface
+// lost it, for example by going away and coming back. A socket that is still a
+// member is left alone.
+func RejoinGroup(conn *net.UDPConn, iface *net.Interface, group net.IP) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	mreq := &syscall.IPMreq{Multiaddr: [4]byte(group.To4())}
+	if v4 := InterfaceIPv4(iface); v4 != nil {
+		mreq.Interface = [4]byte(v4)
+	}
+	// The usual result is an error saying that the socket is already a member.
+	_ = raw.Control(func(fd uintptr) {
+		_ = syscall.SetsockoptIPMreq(syscall.Handle(fd), syscall.IPPROTO_IP, syscall.IP_ADD_MEMBERSHIP, mreq)
+	})
 }

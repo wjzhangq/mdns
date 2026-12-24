@@ -8,6 +8,7 @@
 package proxy
 
 import (
+	"errors"
 	"net"
 	"sort"
 	"strconv"
@@ -33,15 +34,17 @@ type Config struct {
 	Origin   string // this proxy's origin, published as via=
 	Max      int
 	// LocalNets are subnets considered local; entries with any address in
-	// them are never proxied. Default: every non-loopback interface network.
+	// them are never proxied. Default: every non-loopback interface network,
+	// looked up again on each sync.
 	LocalNets []*net.IPNet
 	Logf      func(format string, a ...any)
 }
 
 type proxied struct {
+	entry      registry.Entry
 	ips        string
 	txt        string
-	responders []*mdns.Responder
+	responders map[int]*mdns.Responder // by interface index
 }
 
 // Publisher keeps one set of responders per proxied hostname.
@@ -54,9 +57,6 @@ type Publisher struct {
 func New(cfg Config) *Publisher {
 	if cfg.Max <= 0 {
 		cfg.Max = DefaultMax
-	}
-	if cfg.LocalNets == nil {
-		cfg.LocalNets = interfaceNets()
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
@@ -83,9 +83,35 @@ func Candidates(entries []registry.Entry, localNets []*net.IPNet, max int) []reg
 	return out
 }
 
+// SetIfaces moves publishing to ifaces. Active records are withdrawn and
+// published again by the next Sync.
+func (p *Publisher) SetIfaces(ifaces []*net.Interface) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cfg.Ifaces = ifaces
+	p.withdrawAll()
+}
+
+// Rejoin restores the multicast membership of interfaces that lost it, and
+// publishes on those that could not be opened before.
+func (p *Publisher) Rejoin() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, cur := range p.active {
+		for _, r := range cur.responders {
+			r.Rejoin()
+		}
+		_ = p.start(cur)
+	}
+}
+
 // Sync reconciles the published set with the registry.
 func (p *Publisher) Sync() {
-	want := Candidates(p.cfg.Registry.List(), p.cfg.LocalNets, p.cfg.Max)
+	nets := p.cfg.LocalNets
+	if nets == nil {
+		nets = interfaceNets()
+	}
+	want := Candidates(p.cfg.Registry.List(), nets, p.cfg.Max)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	keep := map[string]bool{}
@@ -96,8 +122,12 @@ func (p *Publisher) Sync() {
 		cur, ok := p.active[e.Hostname]
 		switch {
 		case !ok:
-			if rs := p.start(e, txt); len(rs) > 0 {
-				p.active[e.Hostname] = &proxied{ips: ips, txt: txtKey, responders: rs}
+			cur = &proxied{entry: e, ips: ips, txt: txtKey, responders: map[int]*mdns.Responder{}}
+			if err := p.start(cur); err != nil {
+				p.cfg.Logf("proxy: %s.local: %v", e.Hostname, err)
+			}
+			if len(cur.responders) > 0 {
+				p.active[e.Hostname] = cur
 				p.cfg.Logf("proxy: publishing %s.local -> %s", e.Hostname, ips)
 			}
 		case cur.ips != ips || cur.txt != txtKey:
@@ -107,7 +137,7 @@ func (p *Publisher) Sync() {
 			if cur.ips != ips {
 				p.cfg.Logf("proxy: %s.local now -> %s", e.Hostname, ips)
 			}
-			cur.ips, cur.txt = ips, txtKey
+			cur.entry, cur.ips, cur.txt = e, ips, txtKey
 		}
 	}
 	for host, cur := range p.active {
@@ -122,25 +152,29 @@ func (p *Publisher) Sync() {
 	}
 }
 
-func (p *Publisher) start(e registry.Entry, txt []string) []*mdns.Responder {
-	var out []*mdns.Responder
+// start publishes cur on every interface where it is not published yet.
+func (p *Publisher) start(cur *proxied) error {
+	var errs []error
 	for _, ifc := range p.cfg.Ifaces {
+		if cur.responders[ifc.Index] != nil {
+			continue
+		}
 		r := mdns.NewResponder(mdns.ResponderConfig{
 			Iface:    ifc,
 			Group:    p.cfg.Group,
 			Port:     p.cfg.MdnsPort,
-			Hostname: e.Hostname,
-			IPs:      e.IPs,
-			TXT:      txt,
+			Hostname: cur.entry.Hostname,
+			IPs:      cur.entry.IPs,
+			TXT:      p.txt(cur.entry),
 			SyncPort: p.cfg.SyncPort,
 		})
-		if err := r.StartAs(e.Hostname); err != nil {
-			p.cfg.Logf("proxy: %s.local on %s: %v", e.Hostname, ifc.Name, err)
+		if err := r.StartAs(cur.entry.Hostname); err != nil {
+			errs = append(errs, err)
 			continue
 		}
-		out = append(out, r)
+		cur.responders[ifc.Index] = r
 	}
-	return out
+	return errors.Join(errs...)
 }
 
 func (p *Publisher) txt(e registry.Entry) []string {
@@ -178,6 +212,10 @@ func (p *Publisher) Run(stop <-chan struct{}) {
 func (p *Publisher) closeAll() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.withdrawAll()
+}
+
+func (p *Publisher) withdrawAll() {
 	for host, cur := range p.active {
 		for _, r := range cur.responders {
 			r.Close()
