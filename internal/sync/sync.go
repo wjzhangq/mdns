@@ -20,9 +20,8 @@ const (
 	TypeBye             = "bye"
 )
 
-// maxPacket leaves room for the headers of common VPNs and fits two typical
-// entries.
-const maxPacket = 1300
+// maxPacket fits the 1280-byte MTU of Tailscale and similar tunnels.
+const maxPacket = 1232
 
 type chunkProgress struct {
 	chunks int
@@ -296,9 +295,12 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 	linkDone := map[string]bool{} // nodes on the link that delivered everything
 	askedAll := link == nil
 
+	// Leave time to ask everyone when the timeout is short.
+	within, grace := min(repliesWithin, timeout/2), min(replyGrace, timeout/2)
 	end := time.Now().Add(timeout)
 	deadline := end
-	linkDeadline := time.Now().Add(repliesWithin) // for the limited request
+	linkDeadline := time.Now().Add(within) // for the limited request
+	var notBefore time.Time                // time the second request needs
 	buf := make([]byte, 9000)
 	for {
 		wait := deadline
@@ -318,8 +320,9 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 			if !askedAll && len(linkDone) < fewReplies && now.Before(end) {
 				askedAll = true
 				_ = link.requestSnapshot("", replyConn, 0)
+				notBefore = earlier(end, now.Add(within))
 				if deadline = end; len(linkDone) > 0 && len(pending) == 0 {
-					deadline = earlier(end, now.Add(replyGrace))
+					deadline = notBefore
 				}
 				continue
 			}
@@ -345,12 +348,16 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 			delete(pending, src.IP.String())
 			if !fromPeer {
 				if len(linkDone) == 0 {
-					linkDeadline = now.Add(replyGrace)
+					linkDeadline = now.Add(grace)
 				}
 				linkDone[m.Origin] = true
 			}
 			if len(pending) == 0 {
-				deadline = earlier(deadline, now.Add(replyGrace))
+				t := now.Add(grace)
+				if t.Before(notBefore) {
+					t = notBefore
+				}
+				deadline = earlier(deadline, t)
 			}
 		}
 	}

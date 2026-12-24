@@ -99,14 +99,15 @@ Message `type` values:
   delivered every chunk, and sets `origin` so that it does not answer itself.
   A node hears a request once per interface it uses and answers it once.
   Every service node replies unicast with its aggregated registry split into
-  `snapshot{origin, entries, chunk, chunks}` packets bounded to ~1300 bytes.
+  `snapshot{origin, entries, chunk, chunks}` packets bounded to ~1230 bytes.
 - `max_replies`: every node holds the whole registry, so clients and starting
   nodes ask only 3 to answer. Each node ranks the live origins it has heard
   announce from the requester's subnet by `sha256(reply_addr | origin)` and
   answers when it is among the first 3; origins learned through `--peer` do not
   count. The requester repeats the request without the field, which every node
   answers, when nobody has finished after 300ms or fewer than 3 have 200ms after
-  the first. Older versions ignore the field and always answer.
+  the first. Nodes still fetching the registry after a start answer only that
+  second request. Older versions ignore the field and always answer.
   Consumer nodes never reply.
 - `bye{origin}`: graceful shutdown; receivers drop entries of that origin.
 

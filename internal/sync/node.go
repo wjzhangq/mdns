@@ -39,7 +39,8 @@ type Node struct {
 	seq    uint64
 	closed bool
 
-	onLink map[string]map[string]bool // origin -> subnets it announced from
+	onLink   map[string]map[string]bool // origin -> subnets it announced from
+	starting int                        // links whose hosts are still being fetched
 
 	lastReq   Message // last answered snapshot request
 	lastReqAt time.Time
@@ -129,6 +130,7 @@ func (n *Node) SetInterfaces(ifaces []net.Interface) error {
 			continue
 		}
 		n.links[key] = tr
+		n.starting++
 		n.readers.Add(2)
 		go func() {
 			defer n.readers.Done()
@@ -137,6 +139,9 @@ func (n *Node) SetInterfaces(ifaces []net.Interface) error {
 		go func() {
 			defer n.readers.Done()
 			n.bootstrap(tr)
+			n.mu.Lock()
+			n.starting--
+			n.mu.Unlock()
 		}()
 	}
 	for key, tr := range n.links {
@@ -502,6 +507,11 @@ func (n *Node) chosen(m Message, srcIP net.IP, entries []registry.Entry) bool {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.starting > 0 {
+		// The requester would take a partial registry for a full one. Without
+		// enough replies it asks everyone.
+		return false
+	}
 	subnet := n.subnetLocked(srcIP)
 	if subnet == "" {
 		return true

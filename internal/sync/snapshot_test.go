@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,13 @@ import (
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/testnet"
 )
+
+// skipStart makes n answer limited requests although it has just started.
+func skipStart(n *Node) {
+	n.mu.Lock()
+	n.starting = 0
+	n.mu.Unlock()
+}
 
 // startCrowd runs count nodes that all know each other.
 func startCrowd(t *testing.T, count, port int) []*Node {
@@ -34,6 +42,9 @@ func startCrowd(t *testing.T, count, port int) []*Node {
 		}
 		return true
 	})
+	for _, n := range nodes {
+		skipStart(n)
+	}
 	return nodes
 }
 
@@ -131,6 +142,7 @@ func TestSnapshotAsksEveryoneAfterTooFewReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	var delay atomic.Int64 // before "other" answers
 	go func() {
 		buf := make([]byte, 9000)
 		for {
@@ -146,11 +158,11 @@ func TestSnapshotAsksEveryoneAfterTooFewReplies(t *testing.T) {
 				e := registry.Entry{Origin: origin, Hostname: origin, Seq: 1}
 				return Message{Type: TypeSnapshot, Origin: origin, Entries: []registry.Entry{e}, Chunks: 1}
 			}
-			msgs := []Message{answer("fresh")}
+			_ = sendUnicastBatch(m.ReplyAddr, []Message{answer("fresh")})
 			if m.MaxReplies == 0 {
-				msgs = append(msgs, answer("other"))
+				time.Sleep(time.Duration(delay.Load()))
+				_ = sendUnicastBatch(m.ReplyAddr, []Message{answer("other")})
 			}
-			_ = sendUnicastBatch(m.ReplyAddr, msgs)
 		}
 	}()
 	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -158,9 +170,19 @@ func TestSnapshotAsksEveryoneAfterTooFewReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer silent.Close()
-	for name, peers := range map[string][]string{"link only": nil, "silent peer": {silent.LocalAddr().String()}} {
-		t.Run(name, func(t *testing.T) {
-			entries, err := RequestSnapshotWithPeers(iface, testGroup, port, peers, 900*time.Millisecond)
+	for _, tc := range []struct {
+		name           string
+		peers          []string
+		delay, timeout time.Duration
+	}{
+		{name: "link only", timeout: 900 * time.Millisecond},
+		{name: "silent peer", peers: []string{silent.LocalAddr().String()}, timeout: 900 * time.Millisecond},
+		{name: "slow reply", delay: 220 * time.Millisecond, timeout: 900 * time.Millisecond},
+		{name: "short timeout", timeout: 200 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			delay.Store(int64(tc.delay))
+			entries, err := RequestSnapshotWithPeers(iface, testGroup, port, tc.peers, tc.timeout)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,6 +197,13 @@ func TestOffLinkOriginsAreNeverChosen(t *testing.T) {
 	const port = 15483
 	n := startNode(t, "here", port, true, 10*time.Second)
 	n.SetLocal(registry.Entry{Hostname: "here"}, time.Now())
+	if got := repliers(t, port, fewReplies); len(got) != 0 {
+		t.Fatal("answered a limited request before it had fetched the registry")
+	}
+	if got := repliers(t, port, 0); !got["here"] {
+		t.Fatal("a starting node did not answer an unlimited request")
+	}
+	skipStart(n)
 	for i := 0; i < 50; i++ {
 		e := registry.Entry{Origin: fmt.Sprintf("far-%d", i), Hostname: fmt.Sprintf("far-%d", i), Seq: 1}
 		n.handle(Message{Type: TypeAnnounce, Origin: e.Origin, Entries: []registry.Entry{e}}, net.IPv4(203, 0, 113, 9))
