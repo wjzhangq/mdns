@@ -2,14 +2,16 @@ OS ?= $(shell go env GOOS)
 ARCH ?= $(shell go env GOARCH)
 OUT := bin/$(OS)-$(ARCH)
 EXE := $(if $(filter windows,$(OS)),.exe,)
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null)
+LDFLAGS := -X github.com/wjzhangq/mdns/internal/version.Version=$(VERSION)
 export CGO_ENABLED := 0
 
 .PHONY: build build-all test vet cross-check clean
 
 build:
 	@mkdir -p $(OUT)
-	GOOS=$(OS) GOARCH=$(ARCH) go build -trimpath -o $(OUT)/mdnsd$(EXE) ./cmd/mdnsd
-	GOOS=$(OS) GOARCH=$(ARCH) go build -trimpath -o $(OUT)/mdns-cli$(EXE) ./cmd/mdns-cli
+	GOOS=$(OS) GOARCH=$(ARCH) go build -trimpath -ldflags "$(LDFLAGS)" -o $(OUT)/mdnsd$(EXE) ./cmd/mdnsd
+	GOOS=$(OS) GOARCH=$(ARCH) go build -trimpath -ldflags "$(LDFLAGS)" -o $(OUT)/mdns-cli$(EXE) ./cmd/mdns-cli
 	@echo "built $(OUT)/mdnsd$(EXE) $(OUT)/mdns-cli$(EXE)"
 
 build-all:

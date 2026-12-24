@@ -74,9 +74,10 @@ jobs:
             VERSION="dev-${GITHUB_SHA::7}"
           fi
           PKG="mdnsd-${VERSION}-${TARGET}"
+          LDFLAGS="-s -w -X github.com/wjzhangq/mdns/internal/version.Version=${VERSION}"
           mkdir -p "dist/${PKG}"
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "dist/${PKG}/mdnsd${EXT}" ./cmd/mdnsd
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "dist/${PKG}/mdns-cli${EXT}" ./cmd/mdns-cli
+          CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "dist/${PKG}/mdnsd${EXT}" ./cmd/mdnsd
+          CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "dist/${PKG}/mdns-cli${EXT}" ./cmd/mdns-cli
           cp README.md "dist/${PKG}/README.md"
           (cd dist && zip -qr "${PKG}.zip" "${PKG}")
           (cd dist && sha256sum "${PKG}.zip" > "${PKG}.zip.sha256")

@@ -12,6 +12,7 @@ import (
 
 const (
 	recordTTL       = 120
+	legacyTTL       = 10 // cap for resolvers that never see our goodbye
 	refreshInterval = 60 * time.Second
 )
 
@@ -250,22 +251,34 @@ func (r *Responder) loop(gaddr *net.UDPAddr) {
 		if len(answers) == 0 {
 			continue
 		}
-		resp := &Message{Flags: flagResponse | flagAA, Answers: answers}
+		resp, dst := &Message{Flags: flagResponse | flagAA, Answers: answers}, gaddr
+		if src.Port != r.cfg.Port {
+			resp, dst = legacyResponse(m, answers), src
+		}
 		pkt, err := resp.Marshal()
 		if err != nil {
 			continue
 		}
-		if src.Port != r.cfg.Port {
-			_, _ = r.send.WriteToUDP(pkt, src)
-		} else {
-			_, _ = r.send.WriteToUDP(pkt, gaddr)
-		}
+		_, _ = r.send.WriteToUDP(pkt, dst)
 	}
+}
+
+// legacyResponse answers a plain DNS client (RFC 6762 section 6.7), which
+// matches replies by ID and question and does not know the cache-flush bit.
+func legacyResponse(q *Message, answers []Record) *Message {
+	out := make([]Record, len(answers))
+	for i, rec := range answers {
+		rec.Class &^= classFlush
+		rec.TTL = min(rec.TTL, legacyTTL)
+		out[i] = rec
+	}
+	return &Message{ID: q.ID, Flags: flagResponse | flagAA, Questions: q.Questions, Answers: out}
 }
 
 type recordKey struct {
 	name string
 	typ  uint16
+	data string
 }
 
 func (r *Responder) match(qs []Question) []Record {
@@ -273,7 +286,7 @@ func (r *Responder) match(qs []Question) []Record {
 	seen := map[recordKey]bool{}
 	var instances, targets []string
 	add := func(rec Record) {
-		key := recordKey{rec.Name, rec.Type}
+		key := recordKey{rec.Name, rec.Type, string(rec.Data)}
 		if seen[key] {
 			return
 		}
@@ -294,6 +307,12 @@ func (r *Responder) match(qs []Question) []Record {
 	for _, rq := range qs {
 		name := cleanName(rq.Name)
 		typ := rq.Type
+		// Without a negative answer, resolvers that ask for A and AAAA wait for
+		// the AAAA query to time out (RFC 6762 section 6.1).
+		if typ != TypeA && typ != TypeANY && r.hasA(name) {
+			add(Record{Name: name, Type: TypeNSEC, Class: ClassIN | classFlush, TTL: recordTTL, Data: nsecOnlyA(name)})
+			continue
+		}
 		for _, rec := range r.records {
 			if rec.Name != name {
 				continue
@@ -345,6 +364,15 @@ func (r *Responder) match(qs []Question) []Record {
 		}
 	}
 	return out
+}
+
+func (r *Responder) hasA(name string) bool {
+	for _, rec := range r.records {
+		if rec.Name == name && rec.Type == TypeA {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Responder) announce(initial bool) {

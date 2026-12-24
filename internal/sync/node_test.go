@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/registry"
+	"github.com/wjzhangq/mdns/internal/testnet"
 )
 
 const testGroup = "224.0.0.251"
@@ -14,7 +15,7 @@ const testGroup = "224.0.0.251"
 func startNode(t *testing.T, origin string, port int, respond bool, interval time.Duration) *Node {
 	t.Helper()
 	n := NewNode(NodeConfig{Origin: origin, Registry: registry.New(3 * interval), Group: testGroup, Port: port, Respond: respond, Interval: interval, TTL: 3 * interval})
-	if err := n.SetInterfaces([]net.Interface{*testIface(t)}); err != nil {
+	if err := n.SetInterfaces([]net.Interface{*testnet.Iface(t)}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(n.Close)

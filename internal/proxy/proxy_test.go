@@ -7,6 +7,7 @@ import (
 
 	"github.com/wjzhangq/mdns/internal/mdns"
 	"github.com/wjzhangq/mdns/internal/registry"
+	"github.com/wjzhangq/mdns/internal/testnet"
 )
 
 func TestCandidatesSkipsLocalAndLocallyClaimed(t *testing.T) {
@@ -32,27 +33,8 @@ func TestCandidatesSkipsLocalAndLocallyClaimed(t *testing.T) {
 	}
 }
 
-func testIface(t *testing.T) *net.Interface {
-	t.Helper()
-	ifaces, _ := net.Interfaces()
-	for _, ni := range ifaces {
-		if ni.Flags&net.FlagUp == 0 || ni.Flags&net.FlagLoopback != 0 || ni.Flags&net.FlagMulticast == 0 {
-			continue
-		}
-		addrs, _ := ni.Addrs()
-		for _, a := range addrs {
-			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil && !ipn.IP.IsLoopback() && !ipn.IP.IsLinkLocalUnicast() {
-				ni := ni
-				return &ni
-			}
-		}
-	}
-	t.Skip("no multicast interface available")
-	return nil
-}
-
 func TestPublisherAnswersForRemoteHost(t *testing.T) {
-	ifi := testIface(t)
+	ifi := testnet.Iface(t)
 	const port = 15462
 	reg := registry.New(time.Minute)
 	reg.Apply(registry.Entry{Origin: "far", Hostname: "far-host", Seq: 1, IPs: []net.IP{net.ParseIP("203.0.113.7")}}, time.Now())

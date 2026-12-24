@@ -6,10 +6,11 @@ import (
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/mdns"
+	"github.com/wjzhangq/mdns/internal/testnet"
 )
 
 func TestQueryDirectIPsStandardPort(t *testing.T) {
-	ifi := testIface(t)
+	ifi := testnet.Iface(t)
 	const port = 15459
 	r := mdns.NewResponder(mdns.ResponderConfig{
 		Iface:    ifi,

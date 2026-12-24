@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"crypto/sha256"
 	"errors"
 	"net"
 	"sync"
@@ -38,7 +39,10 @@ type Node struct {
 	seq    uint64
 	closed bool
 
-	lastReq   string // reply address of the last answered snapshot request
+	onLink   map[string]map[string]bool // origin -> subnets it announced from
+	starting int                        // links whose hosts are still being fetched
+
+	lastReq   Message // last answered snapshot request
 	lastReqAt time.Time
 
 	stop    chan struct{}
@@ -82,6 +86,7 @@ func NewNode(cfg NodeConfig) *Node {
 		interval: cfg.Interval,
 		ttl:      cfg.TTL,
 		links:    map[linkKey]*Transport{},
+		onLink:   map[string]map[string]bool{},
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 	}
@@ -125,6 +130,7 @@ func (n *Node) SetInterfaces(ifaces []net.Interface) error {
 			continue
 		}
 		n.links[key] = tr
+		n.starting++
 		n.readers.Add(2)
 		go func() {
 			defer n.readers.Done()
@@ -133,6 +139,9 @@ func (n *Node) SetInterfaces(ifaces []net.Interface) error {
 		go func() {
 			defer n.readers.Done()
 			n.bootstrap(tr)
+			n.mu.Lock()
+			n.starting--
+			n.mu.Unlock()
 		}()
 	}
 	for key, tr := range n.links {
@@ -164,12 +173,13 @@ func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
 	}
 	e.Seq = n.seq + 1
 	n.seq = e.Seq
-	e.UpdatedAt = now
+	e.UpdatedAt = now.UTC().Truncate(time.Second)
 	// Announce the same addresses the registry stores. The caller's copy keeps
 	// every interface address so the daemon can still tell a real change from
 	// this strip.
-	announced := e
+	announced := e.Clone()
 	announced.IPs = registry.IPv4Only(e.IPs)
+	shortenTimes(&announced)
 	n.local = announced
 	burst := n.respond && !n.closed
 	if burst {
@@ -305,8 +315,12 @@ func (n *Node) bootstrap(tr *Transport) {
 		conn.Close()
 	}()
 	buf := make([]byte, 9000)
-	for _, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
-		_ = tr.requestSnapshot(n.Origin, conn)
+	for i, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
+		maxReplies := 0
+		if i == 0 {
+			maxReplies = fewReplies
+		}
+		_ = tr.requestSnapshot(n.Origin, conn, maxReplies)
 		_ = conn.SetReadDeadline(time.Now().Add(wait))
 		progress := map[string]*chunkProgress{}
 		complete := false
@@ -346,6 +360,7 @@ func (n *Node) loop() {
 			return
 		case <-expire.C:
 			n.Reg.Expire(time.Now())
+			n.forgetOffline()
 		}
 	}
 }
@@ -383,6 +398,7 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 		if m.Origin == n.Origin {
 			return
 		}
+		n.noteOnLink(m.Origin, srcIP)
 		for _, e := range m.Entries {
 			if e.Origin != m.Origin || e.Origin == n.Origin {
 				continue
@@ -404,10 +420,13 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 			n.Reg.RemoveOrigin(m.Origin)
 		}
 	case TypeSnapshotRequest:
-		if !n.respond || m.Origin == n.Origin || !validReplyAddr(m.ReplyAddr, srcIP) || n.repeatedRequest(m.ReplyAddr, now) {
+		if !n.respond || m.Origin == n.Origin || !validReplyAddr(m.ReplyAddr, srcIP) || n.repeatedRequest(m, now) {
 			return
 		}
 		entries := n.Reg.List()
+		if !n.chosen(m, srcIP, entries) {
+			return
+		}
 		chunks := splitEntries(entries)
 		msgs := make([]Message, 0, len(chunks))
 		for i, c := range chunks {
@@ -426,12 +445,101 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 // repeatedRequest reports whether a request was just answered. Linux delivers
 // a multicast packet to every socket on the port whatever interface the socket
 // joined on, so a node with several links sees each request several times.
-func (n *Node) repeatedRequest(replyAddr string, now time.Time) bool {
+func (n *Node) repeatedRequest(m Message, now time.Time) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if replyAddr == n.lastReq && now.Sub(n.lastReqAt) < 100*time.Millisecond {
+	if m.ReplyAddr == n.lastReq.ReplyAddr && m.MaxReplies == n.lastReq.MaxReplies && now.Sub(n.lastReqAt) < 100*time.Millisecond {
 		return true
 	}
-	n.lastReq, n.lastReqAt = replyAddr, now
+	n.lastReq, n.lastReqAt = m, now
 	return false
+}
+
+// subnetLocked returns the subnet of the link ip is on, or "" when it is on
+// none.
+func (n *Node) subnetLocked(ip net.IP) string {
+	for _, tr := range n.links {
+		for _, ipn := range tr.nets {
+			if ipn.Contains(ip) {
+				return ipn.IP.Mask(ipn.Mask).String()
+			}
+		}
+	}
+	return ""
+}
+
+// noteOnLink remembers where origin announces itself. Peers on other subnets
+// announce too, but cannot hear requests multicast on the link.
+func (n *Node) noteOnLink(origin string, srcIP net.IP) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	subnet := n.subnetLocked(srcIP)
+	if subnet == "" {
+		return
+	}
+	if n.onLink[origin] == nil {
+		n.onLink[origin] = map[string]bool{}
+	}
+	n.onLink[origin][subnet] = true
+}
+
+func (n *Node) forgetOffline() {
+	alive := map[string]bool{}
+	for _, e := range n.Reg.List() {
+		alive[e.Origin] = true
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for origin := range n.onLink {
+		if !alive[origin] {
+			delete(n.onLink, origin)
+		}
+	}
+}
+
+// chosen reports whether this node is among the m.MaxReplies nodes that answer
+// m. Nodes decide alone by ranking the origins they know on the requester's
+// link. One that knows too few answers needlessly; when the chosen ones are
+// gone, the requester asks everyone.
+func (n *Node) chosen(m Message, srcIP net.IP, entries []registry.Entry) bool {
+	if m.MaxReplies <= 0 {
+		return true
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.starting > 0 {
+		// The requester would take a partial registry for a full one. Without
+		// enough replies it asks everyone.
+		return false
+	}
+	subnet := n.subnetLocked(srcIP)
+	if subnet == "" {
+		return true
+	}
+	own := replyRank(m.ReplyAddr, n.Origin)
+	before := map[string]bool{}
+	for _, e := range entries {
+		if e.Origin != n.Origin && e.Origin != m.Origin && n.onLink[e.Origin][subnet] && replyRank(m.ReplyAddr, e.Origin) < own {
+			before[e.Origin] = true
+		}
+	}
+	return len(before) < m.MaxReplies
+}
+
+// replyRank orders origins differently for every request, to spread the load.
+func replyRank(replyAddr, origin string) string {
+	sum := sha256.Sum256([]byte(replyAddr + "|" + origin))
+	return string(sum[:])
+}
+
+// shortenTimes drops precision nobody needs from e; nanoseconds make up a good
+// part of a packet. The start time stays finer because it tells two quick
+// restarts apart.
+func shortenTimes(e *registry.Entry) {
+	e.StartedAt = e.StartedAt.UTC().Truncate(time.Millisecond)
+	for i := range e.Services {
+		svc := &e.Services[i]
+		svc.CheckedAt = svc.CheckedAt.UTC().Truncate(time.Second)
+		svc.ChangedAt = svc.ChangedAt.UTC().Truncate(time.Second)
+	}
 }

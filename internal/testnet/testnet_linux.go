@@ -1,4 +1,3 @@
-// Package testnet lets tests use interfaces and addresses of their own.
 package testnet
 
 import (

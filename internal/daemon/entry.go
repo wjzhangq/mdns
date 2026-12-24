@@ -20,8 +20,8 @@ func buildTXT(e registry.Entry) []string {
 		kv = append(kv, "domain="+e.Domain)
 	}
 	if len(e.Services) > 0 {
-		kv = append(kv, "ports="+compactPorts(e.Services))
-		kv = append(kv, "svc="+compactServices(e.Services))
+		kv = append(kv, mdns.SplitTXT("ports", portItems(e.Services))...)
+		kv = append(kv, mdns.SplitTXT("svc", serviceItems(e.Services))...)
 	}
 	return mdns.TXTStrings(kv...)
 }
@@ -59,30 +59,42 @@ func withChangeTimes(prev, fresh []registry.Service) []registry.Service {
 	return out
 }
 
-func compactPorts(list []registry.Service) string {
-	parts := make([]string, 0, len(list))
-	for _, p := range list {
-		state := "c"
-		if p.State == "open" {
-			state = "o"
-		}
-		parts = append(parts, fmt.Sprintf("%d:%s", p.Port, state))
+func stateCode(s registry.Service) string {
+	if s.State == "open" {
+		return "o"
 	}
-	return strings.Join(parts, ",")
+	return "c"
 }
 
-// compactServices encodes "port:type+type:state" entries; untyped services
-// keep an empty type field, e.g. "22::o".
-func compactServices(list []registry.Service) string {
-	parts := make([]string, 0, len(list))
+// portItems encodes services for readers that do not know "svc", as
+// "port:state".
+func portItems(list []registry.Service) []string {
+	out := make([]string, 0, len(list))
 	for _, p := range list {
-		state := "c"
-		if p.State == "open" {
-			state = "o"
-		}
-		parts = append(parts, fmt.Sprintf("%d:%s:%s", p.Port, strings.Join(p.Types, "+"), state))
+		out = append(out, fmt.Sprintf("%d:%s", p.Port, stateCode(p)))
 	}
-	return strings.Join(parts, ",")
+	return out
+}
+
+// maxItemTypes keeps one item with types of the longest allowed name inside a
+// TXT string.
+const maxItemTypes = 6
+
+// serviceItems encodes services as "port:type+type:state"; untyped services
+// keep an empty type field, e.g. "22::o". A port with many types is repeated.
+func serviceItems(list []registry.Service) []string {
+	out := make([]string, 0, len(list))
+	for _, p := range list {
+		types := p.Types
+		for {
+			n := min(len(types), maxItemTypes)
+			out = append(out, fmt.Sprintf("%d:%s:%s", p.Port, strings.Join(types[:n], "+"), stateCode(p)))
+			if types = types[n:]; len(types) == 0 {
+				break
+			}
+		}
+	}
+	return out
 }
 
 func describeConflict(host string, c registry.Conflict, self string) string {
