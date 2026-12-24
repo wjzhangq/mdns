@@ -289,6 +289,27 @@ func (r *Registry) List() []Entry {
 	return out
 }
 
+// Lookup returns the addresses of the live entry whose hostname is host,
+// ignoring case. Unlike Find it never matches domains, display names or OS
+// hostnames, which any node may set to an arbitrary name.
+func (r *Registry) Lookup(host string, now time.Time) ([]net.IP, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var match *Entry
+	for _, e := range r.entries {
+		if !strings.EqualFold(e.Hostname, host) || (!e.ExpiresAt.IsZero() && now.After(e.ExpiresAt)) {
+			continue
+		}
+		if match == nil || e.Hostname < match.Hostname {
+			match = &e
+		}
+	}
+	if match == nil {
+		return nil, false
+	}
+	return append([]net.IP(nil), match.IPs...), true
+}
+
 // Find matches an entry by hostname, FQDN, alias, display name or OS hostname.
 func (r *Registry) Find(q string) []Entry {
 	q = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(q), "."))

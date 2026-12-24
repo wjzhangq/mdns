@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/config"
+	"github.com/wjzhangq/mdns/internal/dockerdns"
 	"github.com/wjzhangq/mdns/internal/mdns"
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/ports"
@@ -103,8 +104,9 @@ func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Regis
 		close(proxyDone)
 	}
 
+	dns := startDockerDNS(cfg, reg)
 	st := startStatus(cfg, func() status.Info {
-		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers}
+		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers, DockerDNS: dockerDNSStatus(dns)}
 		if proxyPub != nil {
 			info.Proxied = proxyPub.Hostnames()
 		}
@@ -137,9 +139,31 @@ func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Regis
 	if st != nil {
 		st.Close()
 	}
+	if dns != nil {
+		dns.Close()
+	}
 	for _, n := range nodes {
 		n.Close()
 	}
+}
+
+// startDockerDNS serves DNS to containers when --docker is set, else returns nil.
+func startDockerDNS(cfg config.Config, reg *registry.Registry) *dockerdns.Server {
+	if !cfg.Docker {
+		return nil
+	}
+	return dockerdns.Start(dockerdns.Config{
+		Lookup: func(host string) ([]net.IP, bool) { return reg.Lookup(host, time.Now()) },
+		Logf:   logf,
+	})
+}
+
+func dockerDNSStatus(s *dockerdns.Server) *status.DockerDNS {
+	if s == nil {
+		return nil
+	}
+	listen, errMsg := s.Status()
+	return &status.DockerDNS{Listen: listen, Error: errMsg}
 }
 
 // startStatus serves the loopback status endpoint on the sync port (TCP). A
@@ -213,8 +237,12 @@ func runService(cfg config.Config, ifaces []platform.Iface, reports []platform.R
 	}
 	logf("service mode: %s.local (os=%s, services=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Services), len(ifaces))
 	started := entry.StartedAt
+	dns := startDockerDNS(cfg, reg)
+	if dns != nil {
+		defer dns.Close()
+	}
 	st := startStatus(cfg, func() status.Info {
-		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers}
+		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers, DockerDNS: dockerDNSStatus(dns)}
 	})
 	if st != nil {
 		defer st.Close()
@@ -699,6 +727,9 @@ func describeStatus(info status.Info) string {
 	}
 	if len(info.Proxied) > 0 {
 		s += fmt.Sprintf(", proxying %d host(s)", len(info.Proxied))
+	}
+	if info.DockerDNS != nil {
+		s += ", " + info.DockerDNS.String()
 	}
 	return s + ")"
 }

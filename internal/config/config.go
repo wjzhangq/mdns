@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +59,8 @@ type Config struct {
 	// ProxyPublish (consume only) publishes peer-learned hosts that are off
 	// every local subnet as mDNS records on this link.
 	ProxyPublish bool
+	// Docker serves DNS to containers on the docker0 address (Linux only).
+	Docker bool
 }
 
 // Ports returns the configured ports in declaration order.
@@ -105,6 +108,10 @@ func ParseArgs(args []string) (Config, error) {
 				return cfg, fmt.Errorf("--proxy-publish is only valid for consume")
 			}
 			cfg.ProxyPublish = true
+			continue
+		}
+		if key == "docker" {
+			cfg.Docker = true
 			continue
 		}
 		val := ""
@@ -314,6 +321,9 @@ func (c *Config) Validate() error {
 		if err := validPeer(p); err != nil {
 			return err
 		}
+	}
+	if c.Docker && runtime.GOOS != "linux" {
+		return fmt.Errorf("--docker is only supported on Linux (Docker Desktop runs containers in a VM without a docker0 interface on this host)")
 	}
 	if c.Mode == ModeConsumer {
 		if c.Hostname != "" || c.Name != "" || c.Domain != "" || len(c.Services) > 0 {
