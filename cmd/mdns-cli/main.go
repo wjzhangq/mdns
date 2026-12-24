@@ -18,6 +18,7 @@ import (
 
 	"github.com/wjzhangq/mdns/internal/client"
 	"github.com/wjzhangq/mdns/internal/config"
+	"github.com/wjzhangq/mdns/internal/dockerdns"
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/status"
@@ -515,10 +516,14 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 	}
 
 	fmt.Print("Local daemon:    ")
-	if info, err := status.Query(opt.SyncPort, 500*time.Millisecond); err != nil {
+	info, err := status.Query(opt.SyncPort, 500*time.Millisecond)
+	if err != nil {
 		fmt.Println("none (run `mdnsd consume` so this host's system resolver keeps <host>.local cached)")
 	} else {
 		fmt.Println(describeDaemon(info))
+	}
+	for _, h := range dockerHints(info.DockerDNS) {
+		fmt.Printf("Docker DNS:      %s\n", h)
 	}
 
 	entries, err := client.Fetch(opt)
@@ -562,7 +567,24 @@ func describeDaemon(info status.Info) string {
 	if len(info.Proxied) > 0 {
 		s += fmt.Sprintf(", proxying %d host(s)", len(info.Proxied))
 	}
+	if info.DockerDNS != nil {
+		s += ", " + info.DockerDNS.String()
+	}
 	return s
+}
+
+// dockerHints checks that Docker's default container DNS matches what the local
+// daemon serves. It returns nothing on hosts without docker0.
+func dockerHints(dns *status.DockerDNS) []string {
+	addr, err := dockerdns.BridgeAddr()
+	if err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(dockerdns.DaemonConfigPath)
+	if err != nil && !os.IsNotExist(err) {
+		return []string{err.Error()}
+	}
+	return dockerdns.ConfigHints(b, addr.String(), dns != nil && dns.Listen != "")
 }
 
 // noNodesHint explains the usual cause when multicast works locally but no

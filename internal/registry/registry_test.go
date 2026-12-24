@@ -241,3 +241,20 @@ func TestServicesCloneAndPreserve(t *testing.T) {
 		t.Fatalf("services not preserved: %+v", e2.Services)
 	}
 }
+
+func TestLookupMatchesOnlyLiveHostnames(t *testing.T) {
+	now := time.Now()
+	r := New(time.Minute)
+	r.Apply(Entry{Origin: "a", Hostname: "Dev-01", Domain: "github.com", DisplayName: "nas", OSHostname: "box", Seq: 1, IPs: []net.IP{net.IPv4(10, 0, 0, 1)}}, now)
+	if ips, ok := r.Lookup("dev-01", now); !ok || len(ips) != 1 || ips[0].String() != "10.0.0.1" {
+		t.Fatalf("lookup = %v %v", ips, ok)
+	}
+	for _, name := range []string{"github.com", "nas", "box", "dev-01.local", ""} {
+		if _, ok := r.Lookup(name, now); ok {
+			t.Errorf("%q must not match", name)
+		}
+	}
+	if _, ok := r.Lookup("dev-01", now.Add(2*time.Minute)); ok {
+		t.Error("expired entry returned")
+	}
+}

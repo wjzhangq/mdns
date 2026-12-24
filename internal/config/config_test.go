@@ -1,6 +1,7 @@
 package config
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +103,24 @@ func TestParsePeers(t *testing.T) {
 	cfg, err = ParseArgs([]string{"serve", "--host", "h", "--peer", "10.0.0.1"})
 	if err != nil || len(cfg.Peers) != 1 {
 		t.Fatalf("serve peers: %+v %v", cfg, err)
+	}
+}
+
+func TestParseDocker(t *testing.T) {
+	for _, args := range [][]string{{"serve", "--host", "h", "--docker", "--service", "22"}, {"consume", "--docker"}} {
+		cfg, err := ParseArgs(args)
+		if runtime.GOOS != "linux" {
+			if err == nil {
+				t.Errorf("%v: expected an error outside Linux", args)
+			}
+			continue
+		}
+		if err != nil || !cfg.Docker {
+			t.Errorf("%v: docker=%v err=%v", args, cfg.Docker, err)
+		}
+	}
+	if cfg, err := ParseArgs([]string{"consume"}); err != nil || cfg.Docker {
+		t.Errorf("docker mode must be off by default: %v %v", cfg.Docker, err)
 	}
 }
 
