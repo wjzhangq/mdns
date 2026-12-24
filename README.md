@@ -300,5 +300,6 @@ docs/design.md   协议与记录格式
 - 公网/防火墙后无法从本机验证真实可达性：`open` 表示本机发布地址上可连，真实外部可达性请用 `mdns-cli query --verify-ports` 从其他节点复核。
 - 混跑旧版本节点时，旧节点转发快照可能丢弃服务类型字段，建议全网使用同一版本。
 - 公用网络下的 Windows 可能禁用 mDNS 解析：切换为专用网络，或设置注册表 `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\EnableMulticast=1`。
+- macOS 15 起，程序需要「本地网络」权限才能收发组播，否则发送时报 `no route to host`。从「终端」或 SSH 运行以及以 root 运行不受限制，但 `service install` 安装的 LaunchAgent 受限制：请在「系统设置 > 隐私与安全性 > 本地网络」中允许 `mdnsd`；列表里没有它时，可改为在「终端」中前台运行。日志中的组播自检告警会提示这个问题。
 - 组播需二层可达；Wi-Fi 客户端隔离或交换机 IGMP snooping 会阻断发现，可用 `mdns-cli doctor` 排查；跨网段用 `--peer`。
 - 主机名冲突只标记不阻断：同名时仍按 `seq` 决胜，请根据 `query` 列出的声明者自行改名。
