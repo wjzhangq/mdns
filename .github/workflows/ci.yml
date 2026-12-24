@@ -46,6 +46,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # The runner's firewall drops multicast sent to unknown programs.
+      - name: Allow multicast to test binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Set-NetFirewallProfile -All -Enabled False
       - name: Test
         run: go test ${{ matrix.flags }} ./...
         env:

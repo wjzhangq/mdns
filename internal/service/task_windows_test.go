@@ -3,6 +3,7 @@
 package service
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,21 @@ import (
 	"time"
 )
 
+var recordRun = flag.String("record-run", "", "append a line to this file and exit")
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if *recordRun == "" {
+		os.Exit(m.Run())
+	}
+	f, err := os.OpenFile(*recordRun, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		os.Exit(1)
+	}
+	fmt.Fprintln(f, "run")
+	f.Close()
+}
+
 // TestScheduledTaskRestartsProcess registers a real SYSTEM task, so it only
 // runs where that is wanted (CI) and needs an elevated shell.
 func TestScheduledTaskRestartsProcess(t *testing.T) {
@@ -20,8 +36,12 @@ func TestScheduledTaskRestartsProcess(t *testing.T) {
 	}
 	name := fmt.Sprintf("mdnsd-test-%d", os.Getpid())
 	out := filepath.Join(t.TempDir(), "runs.txt")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Each run appends a line and exits at once, like a crashing daemon.
-	if err := createTask(name, `C:\Windows\System32\cmd.exe`, []string{"/c", "echo run>>" + out}); err != nil {
+	if err := createTask(name, exe, []string{"-record-run", out}); err != nil {
 		t.Fatal(err)
 	}
 	defer exec.Command("schtasks", "/Delete", "/TN", name, "/F").Run()

@@ -13,6 +13,7 @@ func TestRotatingFileRotatesWhileRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { r.f.Close() }() // Windows cannot delete an open file
 	for _, line := range []string{"first line\n", "second line\n", "third line\n"} {
 		if _, err := r.Write([]byte(line)); err != nil {
 			t.Fatal(err)
