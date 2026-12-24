@@ -27,6 +27,12 @@ platform-specific code lives.
   service (systemd / launchd LaunchAgent / scheduled task). Logs: journald,
   `~/Library/Logs/mdnsd.log`, `%ProgramData%\mdnsd\mdnsd.log`; `--log-file`
   mirrors stderr to a file rotated to `.1` above 10MB.
+- The node ID (`origin`) is read from `--state-dir`, else `$STATE_DIRECTORY`
+  (systemd `StateDirectory=mdnsd`), else the user config directory, else
+  `/var/lib/mdnsd` for root on Linux. A node that cannot store it logs a warning.
+- The Windows task is registered from XML: no execution time limit, no battery
+  restrictions, and a one-minute repeating trigger that restarts a dead process
+  (ignored while it is running).
 - Interface/address narrowing: `--iface` picks explicit interfaces (virtual-name
   filtering is skipped for explicit names); `--ip` restricts published
   addresses and must be assigned to the selected interface(s). With only
@@ -43,7 +49,7 @@ platform-specific code lives.
     (sync-first, mDNS fallback), applies `announce`/`bye` events using the same
     merge rules, refreshes TTL on every announce (even equal `seq`), and
     reconciles with a periodic snapshot (default 30s) as a fallback. Entries
-    expire after 90s without refresh. It redraws a human-readable table with an
+    expire after their own `ttl_ms` (90s when absent) without refresh. It redraws a human-readable table with an
     `UPDATED` column only when content changes; no JSON stream. Update lines
     describe the change (`restarted`, `ips a->b`, `8080 closed->open`,
     `conflict duplicate-hostname`, ...).
@@ -81,7 +87,9 @@ Message `type` values:
 
 - `announce{origin, seq, entries}`: on start/change a burst of 3, then every
   `--sync-interval` (default 30s). `removed` is reserved for origin removal.
-- `snapshot_request{reply_addr}`: sent multicast by `mdns-cli` or a new node.
+- `snapshot_request{origin, reply_addr}`: sent multicast by `mdns-cli` or a new
+  node. A starting node retries after 1s, 2s and 4s until one responder has
+  delivered every chunk, and sets `origin` so that it does not answer itself.
   Every service node replies unicast with its aggregated registry split into
   `snapshot{origin, entries, chunk, chunks}` packets bounded to ~1200 bytes.
   Consumer nodes never reply.
@@ -90,7 +98,7 @@ Message `type` values:
 Merge rule: key = hostname; higher `seq` wins; equal `seq` breaks ties by
 origin. An entry from the same origin with a later `started_at` replaces the
 current one regardless of `seq` (daemon restart). Entries expire after
-`3 × sync-interval` without refresh (minimum 6s); a repeated announce with the
+`3 × sync-interval` without refresh (minimum 6s), counted in the origin's interval; a repeated announce with the
 same `seq` renews the TTL. Announce entries must carry `origin` equal to the
 message origin, and snapshot replies are only sent when `reply_addr` matches
 the source IP of the request. Senders finish in-flight announce bursts before
@@ -104,7 +112,15 @@ Entry fields beyond hostname/IPs/services:
   directly. Receivers set `expires_at = now - age_ms + ttl` and drop entries
   already older than the TTL, so peers relaying each other's snapshots cannot
   keep a dead host alive.
+- `ttl_ms`: how long receivers keep the entry without hearing from the origin
+  (three of the origin's sync intervals), clamped to 6s..24h. Receivers use
+  their own TTL when it is absent (older versions).
 - `conflict`: computed by the receiver, never trusted from the wire.
+
+Consumers and `mdns-cli monitor` bind their sync socket to the group address on
+Linux and macOS. A wildcard socket would take the unicast requests addressed to
+a service node on the same host. Windows cannot bind to a group address, so
+there the two still compete.
 
 Conflicts are marked, never enforced. Each registry remembers every
 `(hostname, origin)` claim seen within the TTL. Two live origins claiming one

@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/config"
+	"github.com/wjzhangq/mdns/internal/daemon"
 	"github.com/wjzhangq/mdns/internal/dockerdns"
 	"github.com/wjzhangq/mdns/internal/mdns"
 	"github.com/wjzhangq/mdns/internal/platform"
@@ -46,11 +45,14 @@ func main() {
 		fatal(err)
 	}
 	ttl := 3 * cfg.SyncInterval
-	if ttl < 6*time.Second {
-		ttl = 6 * time.Second
+	if ttl < registry.MinTTL {
+		ttl = registry.MinTTL
 	}
 	reg := registry.New(ttl)
-	origin := loadOrigin(cfg.StateDir)
+	origin, err := daemon.LoadOrigin(cfg.StateDir)
+	if err != nil {
+		logf("warning: %v; this node gets a new identity on every start, set --state-dir to a writable directory", err)
+	}
 	reg.SetOnConflict(func(host string, c registry.Conflict) {
 		logf("warning: %s", describeConflict(host, c, origin))
 	})
@@ -69,7 +71,7 @@ func runConsumer(cfg config.Config, ifaces []platform.Iface, reg *registry.Regis
 	started := time.Now()
 	var nodes []*peersync.Node
 	for _, ifc := range ifaces {
-		tr, err := peersync.NewTransport(&ifc.Net, cfg.Group, cfg.SyncPort)
+		tr, err := peersync.NewPassiveTransport(&ifc.Net, cfg.Group, cfg.SyncPort)
 		if err != nil {
 			fatal(err)
 		}
@@ -604,36 +606,6 @@ func osHostname() string {
 		return ""
 	}
 	return h
-}
-
-func loadOrigin(stateDir string) string {
-	if stateDir == "" {
-		if dir, err := os.UserConfigDir(); err == nil {
-			stateDir = filepath.Join(dir, "mdnsd")
-		}
-	}
-	if stateDir != "" {
-		path := filepath.Join(stateDir, "origin")
-		if b, err := os.ReadFile(path); err == nil {
-			if s := strings.TrimSpace(string(b)); len(s) >= 8 {
-				return s
-			}
-		}
-		id := newOrigin()
-		if err := os.MkdirAll(stateDir, 0o700); err == nil {
-			_ = os.WriteFile(path, []byte(id), 0o600)
-		}
-		return id
-	}
-	return newOrigin()
-}
-
-func newOrigin() string {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 16)
-	}
-	return hex.EncodeToString(buf)
 }
 
 const serviceUsage = `usage:

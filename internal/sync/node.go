@@ -49,6 +49,11 @@ func NewNode(origin string, reg *registry.Registry, tr *Transport, respond bool,
 		done:       make(chan struct{}),
 	}
 	go n.loop()
+	n.peerWG.Add(1)
+	go func() {
+		defer n.peerWG.Done()
+		n.bootstrap(tr)
+	}()
 	if respond {
 		n.senders.Add(1)
 		go func() {
@@ -62,7 +67,14 @@ func NewNode(origin string, reg *registry.Registry, tr *Transport, respond bool,
 // SetLocal updates the node's own entry and announces it immediately.
 func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
 	n.mu.Lock()
+	renamedFrom := ""
+	if n.local.Hostname != e.Hostname {
+		renamedFrom = n.local.Hostname
+	}
 	e.Origin = n.Origin
+	if n.ttl >= registry.MinTTL {
+		e.TTLMs = n.ttl.Milliseconds()
+	}
 	e.Seq = n.seq + 1
 	n.seq = e.Seq
 	e.UpdatedAt = now
@@ -76,9 +88,13 @@ func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
 	if burst {
 		n.senders.Add(1)
 	}
-	n.mu.Unlock()
-	// Keep the local entry fresh in the registry too.
+	// Registry updates stay under n.mu so that refreshAndAnnounce cannot put
+	// the previous name back.
+	if renamedFrom != "" {
+		n.Reg.Remove(n.Origin, renamedFrom)
+	}
 	n.Reg.Apply(announced, now)
+	n.mu.Unlock()
 	if burst {
 		go func() {
 			defer n.senders.Done()
@@ -159,25 +175,20 @@ func (n *Node) announceLoop() {
 func (n *Node) refreshAndAnnounce() {
 	n.mu.Lock()
 	e := n.local
-	n.mu.Unlock()
 	if e.Hostname == "" {
+		n.mu.Unlock()
 		return
 	}
 	now := time.Now()
 	if !n.Reg.Refresh(n.Origin, now) {
 		n.Reg.Apply(e, now)
 	}
+	n.mu.Unlock()
 	n.send(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
 }
 
 func (n *Node) announceBurst() {
-	n.mu.Lock()
-	e := n.local
-	n.mu.Unlock()
-	if e.Hostname == "" {
-		return
-	}
-	for i, d := range []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond} {
+	for _, d := range []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond} {
 		select {
 		case <-n.stop:
 			return
@@ -188,16 +199,67 @@ func (n *Node) announceBurst() {
 			return
 		default:
 		}
-		if i == 0 {
-			n.Reg.Apply(e, time.Now())
+		// Read the entry each time: it may have been renamed during the burst.
+		n.mu.Lock()
+		e := n.local
+		n.mu.Unlock()
+		if e.Hostname == "" {
+			return
 		}
 		n.send(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
 	}
 }
 
+// bootstrap fetches the registry other nodes on the link already hold, so a
+// node that just started does not have to wait for their next periodic
+// announce. It gives up when nobody answers: there is nothing to learn then.
+func (n *Node) bootstrap(tr *Transport) {
+	conn, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		return
+	}
+	finished := make(chan struct{})
+	defer close(finished)
+	go func() {
+		select {
+		case <-n.stop:
+		case <-finished:
+		}
+		conn.Close()
+	}()
+	buf := make([]byte, 9000)
+	for _, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
+		_ = tr.requestSnapshot(n.Origin, conn)
+		_ = conn.SetReadDeadline(time.Now().Add(wait))
+		progress := map[string]*chunkProgress{}
+		complete := false
+		for {
+			nr, src, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				break
+			}
+			m, err := decode(buf[:nr])
+			if err != nil || m.Type != TypeSnapshot || m.Origin == n.Origin {
+				continue
+			}
+			n.handle(m, src.IP)
+			complete = trackChunk(progress, m) || complete
+		}
+		select {
+		case <-n.stop:
+			return
+		default:
+		}
+		if complete {
+			return
+		}
+	}
+}
+
 func (n *Node) loop() {
 	defer close(n.done)
-	expire := time.NewTicker(n.ttl / 3)
+	// Entries carry their own TTL, which may be shorter than this node's.
+	expire := time.NewTicker(min(n.ttl/3, 5*time.Second))
 	defer expire.Stop()
 	go n.readLoop()
 	for {
@@ -269,7 +331,7 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 			n.Reg.RemoveOrigin(m.Origin)
 		}
 	case TypeSnapshotRequest:
-		if !n.respond || !validReplyAddr(m.ReplyAddr, srcIP) {
+		if !n.respond || m.Origin == n.Origin || !validReplyAddr(m.ReplyAddr, srcIP) {
 			return
 		}
 		entries := n.Reg.List()

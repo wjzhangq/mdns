@@ -1,9 +1,12 @@
 package platform
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/netutil"
@@ -249,7 +252,7 @@ func MulticastSelfCheck(iface *net.Interface, group string) error {
 		return fmt.Errorf("invalid multicast group %q", group)
 	}
 	gaddr := &net.UDPAddr{IP: gip, Port: port}
-	conn, err := net.ListenMulticastUDP("udp4", iface, gaddr)
+	conn, err := netutil.ListenGroup(iface, gaddr)
 	if err != nil {
 		return fmt.Errorf("join multicast group on %s: %w", iface.Name, err)
 	}
@@ -263,7 +266,7 @@ func MulticastSelfCheck(iface *net.Interface, group string) error {
 		return fmt.Errorf("select multicast interface %s: %w", iface.Name, err)
 	}
 	if _, err := send.WriteToUDP([]byte("mdns-selfcheck"), gaddr); err != nil {
-		return fmt.Errorf("send multicast probe on %s: %w", iface.Name, err)
+		return fmt.Errorf("send multicast probe on %s: %w%s", iface.Name, err, sendErrorHint(runtime.GOOS, err))
 	}
 	buf := make([]byte, 64)
 	conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
@@ -276,6 +279,15 @@ func MulticastSelfCheck(iface *net.Interface, group string) error {
 			return nil
 		}
 	}
+}
+
+// sendErrorHint explains the error macOS 15 and later return to programs that
+// may not use the local network.
+func sendErrorHint(goos string, err error) string {
+	if goos != "darwin" || !errors.Is(err, syscall.EHOSTUNREACH) {
+		return ""
+	}
+	return " (macOS may be blocking local network access: check System Settings > Privacy & Security > Local Network, or run as root)"
 }
 
 // FirstIface returns the preferred interface for standalone clients.

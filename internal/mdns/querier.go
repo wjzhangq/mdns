@@ -126,7 +126,7 @@ func Browse(iface *net.Interface, group string, port int, timeout time.Duration)
 }
 
 func openSocket(iface *net.Interface, port int, gaddr *net.UDPAddr) (*net.UDPConn, *net.UDPConn, error) {
-	recv, err := net.ListenMulticastUDP("udp4", iface, gaddr)
+	recv, err := netutil.ListenGroup(iface, gaddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen multicast: %w", err)
 	}

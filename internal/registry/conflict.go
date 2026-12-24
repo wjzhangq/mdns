@@ -26,6 +26,8 @@ type Claim struct {
 	IPs    []net.IP  `json:"ips,omitempty"`
 	Seq    uint64    `json:"seq"`
 	SeenAt time.Time `json:"seen_at"`
+
+	ttl time.Duration // how long the claim stays live after SeenAt
 }
 
 // Conflict marks a hostname whose ownership looks contested. Conflicts are
@@ -77,15 +79,15 @@ func (r *Registry) recordClaimLocked(e Entry, now time.Time) {
 		byOrigin = map[string]Claim{}
 		r.claims[e.Hostname] = byOrigin
 	}
-	byOrigin[e.Origin] = Claim{Origin: e.Origin, IPs: append([]net.IP(nil), e.IPs...), Seq: e.Seq, SeenAt: now}
+	byOrigin[e.Origin] = Claim{Origin: e.Origin, IPs: append([]net.IP(nil), e.IPs...), Seq: e.Seq, SeenAt: now, ttl: e.TTL(r.ttl)}
 }
 
-// conflictLocked computes the conflict for hostname from claims seen within
-// one TTL. Duplicate claims take precedence over a sequence jump.
+// conflictLocked computes the conflict for hostname from claims still
+// within their TTL. Duplicate claims take precedence over a sequence jump.
 func (r *Registry) conflictLocked(hostname string, now time.Time) *Conflict {
 	var claims []Claim
 	for _, cl := range r.claims[hostname] {
-		if now.Sub(cl.SeenAt) <= r.ttl {
+		if now.Sub(cl.SeenAt) <= cl.ttl {
 			cl.IPs = append([]net.IP(nil), cl.IPs...)
 			claims = append(claims, cl)
 		}
@@ -118,7 +120,7 @@ func (r *Registry) newConflictLocked(hostname string, now time.Time) *Conflict {
 func (r *Registry) pruneConflictsLocked(now time.Time) {
 	for host, byOrigin := range r.claims {
 		for origin, cl := range byOrigin {
-			if now.Sub(cl.SeenAt) > r.ttl {
+			if now.Sub(cl.SeenAt) > cl.ttl {
 				delete(byOrigin, origin)
 			}
 		}

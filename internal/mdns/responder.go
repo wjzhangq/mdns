@@ -72,7 +72,7 @@ func (r *Responder) groupAddr() *net.UDPAddr {
 
 func (r *Responder) bind() error {
 	gaddr := r.groupAddr()
-	conn, err := net.ListenMulticastUDP("udp4", r.cfg.Iface, gaddr)
+	conn, err := netutil.ListenGroup(r.cfg.Iface, gaddr)
 	if err != nil {
 		return fmt.Errorf("listen multicast on %s: %w", r.cfg.Iface.Name, err)
 	}

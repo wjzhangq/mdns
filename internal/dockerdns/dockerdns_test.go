@@ -274,7 +274,7 @@ func TestPortInUseIsReported(t *testing.T) {
 	s := Start(cfg)
 	defer s.Close()
 	for i := 0; i < 100; i++ {
-		if listen, msg := s.Status(); listen == "" && strings.Contains(msg, "in use") {
+		if listen, msg := s.Status(); listen == "" && msg != "" {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

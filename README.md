@@ -13,7 +13,7 @@
 
 | 平台 | 构建目标 | 系统服务托管 |
 |---|---|---|
-| Windows x64 | `windows/amd64` | 计划任务（SYSTEM 登录时启动） |
+| Windows x64 | `windows/amd64` | 计划任务（SYSTEM，开机启动，进程退出后 1 分钟内重新拉起） |
 | Linux x64 | `linux/amd64` | systemd |
 | Linux ARM64 | `linux/arm64` | systemd |
 | macOS ARM64 | `darwin/arm64` | launchd（LaunchAgent） |
@@ -69,6 +69,8 @@ mdnsd service uninstall
 | Linux | `systemctl status` / `systemctl restart` | journald（`journalctl -u mdnsd.service`） |
 | macOS | `launchctl print` / `launchctl kickstart -k` | `~/Library/Logs/mdnsd.log`（旧版 `/tmp/mdnsd.*.log` 兜底） |
 | Windows | `schtasks /Query` / `/End` + `/Run` | `%ProgramData%\mdnsd\mdnsd.log`（安装时自动加 `--log-file`） |
+
+重复执行 `service install` 会用新参数重启服务。
 
 `--log-file <path>` 让日志同时写入文件（超过 10MB 轮转为 `.1`）。
 
@@ -198,10 +200,10 @@ sudo ufw allow from 172.18.0.0/16 to 172.17.0.1 port 53   # 自定义网络，�
 | `--service <spec>` | 可重复：`<port>[:<type>[,<type>...]]`，例如 `8080:openai-compatible`、`8080:http,openai-compatible`、`22`（无类型） |
 | `--name` | 显示名称 |
 | `--domain` | 域名 |
-| `--sync-interval` | 同步周期，默认 30s |
+| `--sync-interval` | 同步周期，默认 30s。各节点可以不同：公告里带有自己的有效期（3 个周期），接收方按它判断过期 |
 | `--port-check` | 端口探测周期，默认 15s |
 | `--group` / `--mdns-port` / `--sync-port` | 组播组与端口，一般无需修改 |
-| `--state-dir` | 状态目录（节点 origin 持久化） |
+| `--state-dir` | 状态目录（节点 origin 持久化）。缺省依次使用 systemd 提供的 `$STATE_DIRECTORY`（`/var/lib/mdnsd`）、用户配置目录下的 `mdnsd`；无法写入时日志会告警，此时每次启动都会被当作新节点 |
 | `--peer <host[:port]>` | 其他网段的服务节点，可重复或逗号分隔；`serve` / `consume` 均可用，见「跨网段」 |
 | `--log-file <path>` | 日志同时写入文件（10MB 轮转）；`serve` / `consume` 均可用 |
 | `--docker` | 为 Docker 容器提供 DNS，默认关闭，仅 Linux；`serve` / `consume` 均可用，见「Docker 容器」 |
@@ -298,5 +300,6 @@ docs/design.md   协议与记录格式
 - 公网/防火墙后无法从本机验证真实可达性：`open` 表示本机发布地址上可连，真实外部可达性请用 `mdns-cli query --verify-ports` 从其他节点复核。
 - 混跑旧版本节点时，旧节点转发快照可能丢弃服务类型字段，建议全网使用同一版本。
 - 公用网络下的 Windows 可能禁用 mDNS 解析：切换为专用网络，或设置注册表 `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\EnableMulticast=1`。
+- macOS 15 起，程序需要「本地网络」权限才能收发组播，否则发送时报 `no route to host`。从「终端」或 SSH 运行以及以 root 运行不受限制，但 `service install` 安装的 LaunchAgent 受限制：请在「系统设置 > 隐私与安全性 > 本地网络」中允许 `mdnsd`；列表里没有它时，可改为在「终端」中前台运行。日志中的组播自检告警会提示这个问题。
 - 组播需二层可达；Wi-Fi 客户端隔离或交换机 IGMP snooping 会阻断发现，可用 `mdns-cli doctor` 排查；跨网段用 `--peer`。
 - 主机名冲突只标记不阻断：同名时仍按 `seq` 决胜，请根据 `query` 列出的声明者自行改名。

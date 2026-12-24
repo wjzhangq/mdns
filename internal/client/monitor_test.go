@@ -234,3 +234,17 @@ func TestWatchReportsEvents(t *testing.T) {
 	node.Close()
 	waitEvent(ChangeRemoved, "dev-watch")
 }
+
+func TestMonitorKeepsPublisherTTL(t *testing.T) {
+	st := newMonitorState(90 * time.Second)
+	now := time.Now()
+	e := registry.Entry{Origin: "o", Hostname: "slow", Seq: 1}
+	st.apply(e, now) // relayed by an older version
+	e.TTLMs = (10 * time.Minute).Milliseconds()
+	st.apply(e, now)
+	e.TTLMs, e.Seq = 0, 2
+	st.apply(e, now)
+	if gone := st.expire(now.Add(5 * time.Minute)); len(gone) != 0 {
+		t.Fatalf("expired before the publisher's TTL: %+v", gone)
+	}
+}

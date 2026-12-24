@@ -2,6 +2,7 @@ package registry
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -256,5 +257,117 @@ func TestLookupMatchesOnlyLiveHostnames(t *testing.T) {
 	}
 	if _, ok := r.Lookup("dev-01", now.Add(2*time.Minute)); ok {
 		t.Error("expired entry returned")
+	}
+}
+
+func TestEntryTTLOverridesReceiver(t *testing.T) {
+	now := time.Now()
+	r := New(90 * time.Second)
+	slow := Entry{Origin: "slow", Hostname: "slow", Seq: 1, TTLMs: (9 * time.Minute).Milliseconds()}
+	quick := Entry{Origin: "quick", Hostname: "quick", Seq: 1, TTLMs: (15 * time.Second).Milliseconds()}
+	legacy := Entry{Origin: "legacy", Hostname: "legacy", Seq: 1}
+	for _, e := range []Entry{slow, quick, legacy} {
+		r.Apply(e, now)
+	}
+	names := func(at time.Duration) string {
+		r.Expire(now.Add(at))
+		var out []string
+		for _, e := range r.List() {
+			out = append(out, e.Hostname)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := names(20 * time.Second); got != "legacy,slow" {
+		t.Errorf("after 20s: %s", got)
+	}
+	// A relay running an older version drops ttl_ms; the known value stays.
+	stripped := slow
+	stripped.TTLMs = 0
+	if !r.Touch(stripped, now.Add(60*time.Second)) {
+		t.Error("repeated entry not refreshed")
+	}
+	if got := names(8 * time.Minute); got != "slow" {
+		t.Errorf("after 8m: %s", got)
+	}
+	if got := names(11 * time.Minute); got != "" {
+		t.Errorf("after 11m: %s", got)
+	}
+}
+
+func TestEntryTTLIsBounded(t *testing.T) {
+	for ms, want := range map[int64]time.Duration{0: time.Minute, -5: time.Minute, 1: MinTTL, 1 << 62: maxTTL, 60_000: time.Minute} {
+		if got := (Entry{TTLMs: ms}).TTL(time.Minute); got != want {
+			t.Errorf("ttl_ms %d = %v, want %v", ms, got, want)
+		}
+	}
+}
+
+func TestSlowClaimantsStayConflicted(t *testing.T) {
+	now := time.Now().Add(-4 * time.Minute)
+	r := New(90 * time.Second)
+	ttl := (9 * time.Minute).Milliseconds()
+	r.Apply(Entry{Origin: "a", Hostname: "dev", Seq: 1, TTLMs: ttl}, now)
+	r.Apply(Entry{Origin: "b", Hostname: "dev", Seq: 1, TTLMs: ttl}, now)
+	r.Expire(time.Now())
+	if got := r.Conflicts(); len(got) != 1 {
+		t.Fatalf("conflict between slow publishers forgotten: %v", got)
+	}
+}
+
+func TestRemoveKeepsOtherOrigins(t *testing.T) {
+	now := time.Now()
+	r := New(time.Minute)
+	r.Apply(Entry{Origin: "a", Hostname: "dev", Seq: 1}, now)
+	r.Remove("b", "dev")
+	if len(r.List()) != 1 {
+		t.Fatal("removed another origin's entry")
+	}
+	r.Remove("a", "dev")
+	r.Remove("a", "missing")
+	if len(r.List()) != 0 {
+		t.Fatal("entry not removed")
+	}
+}
+
+func TestRelayedAgeIsJudgedByKnownTTL(t *testing.T) {
+	r := New(10 * time.Second)
+	now := time.Now()
+	e := Entry{Origin: "slow", Hostname: "slow", Seq: 1, TTLMs: time.Minute.Milliseconds()}
+	r.Apply(e, now)
+	relayed := e
+	relayed.TTLMs, relayed.AgeMs = 0, (20 * time.Second).Milliseconds()
+	if !r.Touch(relayed, now.Add(30*time.Second)) {
+		t.Fatal("a repeat relayed without ttl_ms was treated as expired")
+	}
+	relayed.Seq = 2
+	if !r.Apply(relayed, now.Add(35*time.Second)) {
+		t.Fatal("an update relayed without ttl_ms was treated as expired")
+	}
+}
+
+func TestOtherClaimantTakesOverHostname(t *testing.T) {
+	for name, drop := range map[string]func(*Registry){
+		"rename": func(r *Registry) { r.Remove("a", "dev") },
+		"bye":    func(r *Registry) { r.RemoveOrigin("a") },
+	} {
+		for _, first := range []string{"a", "b"} {
+			r := New(time.Minute)
+			now := time.Now()
+			seq := map[string]uint64{"a": 5, "b": 2}
+			second := map[string]string{"a": "b", "b": "a"}[first]
+			r.Apply(Entry{Origin: first, Hostname: "dev", Seq: seq[first]}, now)
+			r.Apply(Entry{Origin: second, Hostname: "dev", Seq: seq[second]}, now)
+			if got := r.List(); len(got) != 1 || got[0].Origin != "a" {
+				t.Fatalf("%s: before = %+v", name, got)
+			}
+			drop(r)
+			if got := r.List(); len(got) != 1 || got[0].Origin != "b" || got[0].Conflict != nil {
+				t.Fatalf("%s, %s first: after = %+v", name, first, got)
+			}
+			r.RemoveOrigin("b")
+			if got := r.List(); len(got) != 0 {
+				t.Fatalf("%s: left over %+v", name, got)
+			}
+		}
 	}
 }

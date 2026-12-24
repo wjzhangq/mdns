@@ -35,11 +35,42 @@ type Entry struct {
 	// announce this entry. Receivers expire relayed entries relative to it, so
 	// peers pulling snapshots from each other cannot keep a dead host alive.
 	AgeMs int64 `json:"age_ms,omitempty"`
+	// TTLMs is how long the origin wants receivers to keep the entry without
+	// hearing from it again (three of its own sync intervals). Entries from
+	// older versions lack it and use the receiver's TTL.
+	TTLMs int64 `json:"ttl_ms,omitempty"`
 	// Conflict is computed by the registry that serves the entry; it is never
 	// trusted from the wire by another registry.
 	Conflict *Conflict `json:"conflict,omitempty"`
 
 	heardAt time.Time
+}
+
+// Bounds for a TTL taken from the wire. MinTTL is also the smallest TTL a
+// daemon uses for itself.
+const (
+	MinTTL = 6 * time.Second
+	maxTTL = 24 * time.Hour
+)
+
+// TTL returns how long e stays valid without refresh, or def when the origin
+// did not say.
+func (e Entry) TTL(def time.Duration) time.Duration {
+	if e.TTLMs <= 0 {
+		return def
+	}
+	if e.TTLMs > maxTTL.Milliseconds() {
+		return maxTTL
+	}
+	return max(MinTTL, time.Duration(e.TTLMs)*time.Millisecond)
+}
+
+// InheritTTL fills in a missing TTL from cur, an entry of the same origin: a
+// relay running an older version drops the field.
+func (e *Entry) InheritTTL(cur Entry) {
+	if e.TTLMs == 0 {
+		e.TTLMs = cur.TTLMs
+	}
 }
 
 // Clone returns a deep copy safe for concurrent use.
@@ -60,6 +91,7 @@ type Registry struct {
 	mu         sync.Mutex
 	ttl        time.Duration
 	entries    map[string]Entry
+	losers     map[string]Entry // hostname -> entry of another origin that lost the merge
 	onLocal    func(Entry)
 	claims     map[string]map[string]Claim // hostname -> origin -> latest claim
 	seqJumps   map[string]time.Time        // hostname -> last suspicious seq jump
@@ -71,6 +103,7 @@ func New(ttl time.Duration) *Registry {
 	return &Registry{
 		ttl:      ttl,
 		entries:  map[string]Entry{},
+		losers:   map[string]Entry{},
 		claims:   map[string]map[string]Claim{},
 		seqJumps: map[string]time.Time{},
 		flagged:  map[string]bool{},
@@ -115,7 +148,7 @@ func (r *Registry) SetLocal(e Entry, now time.Time) Entry {
 	// IPv6 is stored with an empty IP list instead of looking like "no change".
 	e.IPs = IPv4Only(e.IPs)
 	e.UpdatedAt = now
-	e.ExpiresAt = now.Add(r.ttl)
+	e.ExpiresAt = now.Add(e.TTL(r.ttl))
 	e.heardAt = now
 	r.entries[e.Hostname] = e.Clone()
 	r.recordClaimLocked(e, now)
@@ -133,17 +166,22 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 		return false
 	}
 	e.IPs = IPv4Only(e.IPs)
-	heard, alive := r.heardAt(e, now)
-	if !alive {
-		return false
-	}
 	e.Conflict = nil
-	e.AgeMs = 0
-	e.heardAt = heard
 	r.mu.Lock()
 	cur, ok := r.entries[e.Hostname]
-	r.recordClaimLocked(e, now)
 	sameOrigin := ok && cur.Origin == e.Origin
+	if sameOrigin {
+		e.InheritTTL(cur)
+	}
+	heard, alive := r.heardAt(e, now)
+	if !alive {
+		r.mu.Unlock()
+		return false
+	}
+	e.AgeMs = 0
+	e.heardAt = heard
+	e.ExpiresAt = heard.Add(e.TTL(r.ttl))
+	r.recordClaimLocked(e, now)
 	if sameOrigin && CompareRuns(e, cur) == 0 && e.Seq > cur.Seq+SeqJumpThreshold {
 		r.seqJumps[e.Hostname] = now
 	}
@@ -154,8 +192,14 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 		accepted = !(e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin))
 	}
 	if accepted {
-		e.ExpiresAt = heard.Add(r.ttl)
 		r.entries[e.Hostname] = e.Clone()
+	}
+	if ok && !sameOrigin {
+		if accepted {
+			r.losers[e.Hostname] = cur
+		} else if e.heardAt.After(r.losers[e.Hostname].heardAt) {
+			r.losers[e.Hostname] = e.Clone()
+		}
 	}
 	newly := r.newConflictLocked(e.Hostname, now)
 	cb := r.onConflict
@@ -191,21 +235,20 @@ func SameOriginNewer(e, cur Entry) bool {
 // seq), so periodic re-announcements keep remote entries alive. It reports
 // whether an entry was refreshed.
 func (r *Registry) Touch(e Entry, now time.Time) bool {
-	heard, alive := r.heardAt(e, now)
-	if !alive {
-		return false
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cur, ok := r.entries[e.Hostname]
 	if !ok || cur.Origin != e.Origin || cur.Seq != e.Seq {
 		return false
 	}
-	if !heard.After(cur.heardAt) {
+	e.InheritTTL(cur)
+	heard, alive := r.heardAt(e, now)
+	if !alive || !heard.After(cur.heardAt) {
 		return false
 	}
+	cur.TTLMs = e.TTLMs
 	cur.heardAt = heard
-	cur.ExpiresAt = heard.Add(r.ttl)
+	cur.ExpiresAt = heard.Add(cur.TTL(r.ttl))
 	r.entries[e.Hostname] = cur
 	return true
 }
@@ -217,7 +260,7 @@ func (r *Registry) heardAt(e Entry, now time.Time) (time.Time, bool) {
 	if age < 0 {
 		age = 0
 	}
-	if age >= r.ttl {
+	if age >= e.TTL(r.ttl) {
 		return time.Time{}, false
 	}
 	return now.Add(-age), true
@@ -233,7 +276,7 @@ func (r *Registry) Refresh(origin string, now time.Time) bool {
 		if e.Origin != origin {
 			continue
 		}
-		e.ExpiresAt = now.Add(r.ttl)
+		e.ExpiresAt = now.Add(e.TTL(r.ttl))
 		e.heardAt = now
 		r.entries[k] = e
 		r.recordClaimLocked(e, now)
@@ -242,13 +285,47 @@ func (r *Registry) Refresh(origin string, now time.Time) bool {
 	return refreshed
 }
 
+// dropLocked deletes the entry for hostname. Another live origin that claims
+// the name takes it over at once instead of at its next announce.
+func (r *Registry) dropLocked(hostname string, now time.Time) {
+	delete(r.entries, hostname)
+	if next, ok := r.losers[hostname]; ok {
+		delete(r.losers, hostname)
+		if now.Before(next.ExpiresAt) {
+			r.entries[hostname] = next
+		}
+	}
+}
+
+// Remove deletes origin's entry for hostname, leaving entries and claims of
+// other origins alone.
+func (r *Registry) Remove(origin, hostname string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.losers[hostname].Origin == origin {
+		delete(r.losers, hostname)
+	}
+	if r.entries[hostname].Origin == origin {
+		r.dropLocked(hostname, time.Now())
+	}
+	delete(r.claims[hostname], origin)
+	if len(r.claims[hostname]) == 0 {
+		delete(r.claims, hostname)
+	}
+}
+
 // RemoveOrigin deletes all entries owned by origin.
 func (r *Registry) RemoveOrigin(origin string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for k, e := range r.losers {
+		if e.Origin == origin {
+			delete(r.losers, k)
+		}
+	}
 	for k, e := range r.entries {
 		if e.Origin == origin {
-			delete(r.entries, k)
+			r.dropLocked(k, time.Now())
 		}
 	}
 	for host, byOrigin := range r.claims {
@@ -263,9 +340,14 @@ func (r *Registry) RemoveOrigin(origin string) {
 func (r *Registry) Expire(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for k, e := range r.losers {
+		if now.After(e.ExpiresAt) {
+			delete(r.losers, k)
+		}
+	}
 	for k, e := range r.entries {
 		if !e.ExpiresAt.IsZero() && now.After(e.ExpiresAt) {
-			delete(r.entries, k)
+			r.dropLocked(k, now)
 		}
 	}
 	r.pruneConflictsLocked(now)

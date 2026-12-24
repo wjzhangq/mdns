@@ -2,6 +2,8 @@ package platform
 
 import (
 	"net"
+	"os"
+	"syscall"
 	"testing"
 )
 
@@ -32,5 +34,18 @@ func TestNarrowIPs(t *testing.T) {
 	}
 	if _, err := narrowIPs(ifaces, []net.IP{net.ParseIP("192.0.2.1")}); err == nil {
 		t.Fatal("expected error for missing address")
+	}
+}
+
+func TestSendErrorHint(t *testing.T) {
+	blocked := &net.OpError{Op: "write", Err: os.NewSyscallError("sendto", syscall.EHOSTUNREACH)}
+	if sendErrorHint("darwin", blocked) == "" {
+		t.Error("no hint for a blocked send on macOS")
+	}
+	if h := sendErrorHint("linux", blocked); h != "" {
+		t.Errorf("hint on Linux: %q", h)
+	}
+	if h := sendErrorHint("darwin", syscall.ENETDOWN); h != "" {
+		t.Errorf("hint for another error: %q", h)
 	}
 }
