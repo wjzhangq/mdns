@@ -30,8 +30,8 @@ func ListenReuseUDP(port int) (*net.UDPConn, error) {
 }
 
 // SetMulticastInterface selects the outgoing interface.
-func SetMulticastInterface(conn *net.UDPConn, ip net.IP) error {
-	v4 := ip.To4()
+func SetMulticastInterface(conn *net.UDPConn, iface *net.Interface) error {
+	v4 := InterfaceIPv4(iface)
 	if v4 == nil {
 		return nil
 	}

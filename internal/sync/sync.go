@@ -56,7 +56,7 @@ func NewTransport(iface *net.Interface, group string, port int) (*Transport, err
 		conn.Close()
 		return nil, fmt.Errorf("sync send socket: %w", err)
 	}
-	if err := netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(iface)); err != nil {
+	if err := netutil.SetMulticastInterface(send, iface); err != nil {
 		send.Close()
 		conn.Close()
 		return nil, fmt.Errorf("select multicast interface %s: %w", iface.Name, err)
@@ -325,7 +325,7 @@ func sendLinkRequest(iface *net.Interface, group string, port int, replyConn *ne
 }
 
 func localReplyAddr(iface *net.Interface, port int) string {
-	// Use the same IPv4 the multicast send socket binds to, so receivers can
+	// Use the source IPv4 of packets multicast on iface, so receivers can
 	// verify that reply_addr belongs to the request source address.
 	if ip := netutil.InterfaceIPv4(iface); ip != nil {
 		return net.JoinHostPort(ip.String(), fmt.Sprint(port))

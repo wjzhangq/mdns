@@ -259,7 +259,7 @@ func MulticastSelfCheck(iface *net.Interface, group string) error {
 		return err
 	}
 	defer send.Close()
-	if err := netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(iface)); err != nil {
+	if err := netutil.SetMulticastInterface(send, iface); err != nil {
 		return fmt.Errorf("select multicast interface %s: %w", iface.Name, err)
 	}
 	if _, err := send.WriteToUDP([]byte("mdns-selfcheck"), gaddr); err != nil {

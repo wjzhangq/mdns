@@ -73,7 +73,7 @@ func SendQuestions(iface *net.Interface, group string, port int, names []string)
 		return fmt.Errorf("open send socket: %w", err)
 	}
 	defer send.Close()
-	if err := netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(iface)); err != nil {
+	if err := netutil.SetMulticastInterface(send, iface); err != nil {
 		return fmt.Errorf("select multicast interface: %w", err)
 	}
 	flush := func(qs []Question) error {
@@ -135,7 +135,7 @@ func openSocket(iface *net.Interface, port int, gaddr *net.UDPAddr) (*net.UDPCon
 		recv.Close()
 		return nil, nil, fmt.Errorf("open send socket: %w", err)
 	}
-	if err := netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(iface)); err != nil {
+	if err := netutil.SetMulticastInterface(send, iface); err != nil {
 		send.Close()
 		recv.Close()
 		return nil, nil, fmt.Errorf("select multicast interface: %w", err)

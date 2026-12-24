@@ -81,7 +81,7 @@ func (r *Responder) bind() error {
 		conn.Close()
 		return fmt.Errorf("send socket on port %d: %w", r.cfg.Port, err)
 	}
-	if err := netutil.SetMulticastInterface(send, netutil.InterfaceIPv4(r.cfg.Iface)); err != nil {
+	if err := netutil.SetMulticastInterface(send, r.cfg.Iface); err != nil {
 		send.Close()
 		conn.Close()
 		return fmt.Errorf("select multicast interface %s: %w", r.cfg.Iface.Name, err)
