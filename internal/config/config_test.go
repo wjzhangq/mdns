@@ -105,6 +105,16 @@ func TestParsePeers(t *testing.T) {
 	}
 }
 
+func TestParseIPRejectsIPv6(t *testing.T) {
+	_, err := ParseArgs([]string{"serve", "--host", "dev-01", "--ip", "fd20::1"})
+	if err == nil {
+		t.Fatal("expected --ip to reject an IPv6 address")
+	}
+	if !strings.Contains(err.Error(), "only IPv4 is supported") {
+		t.Fatalf("error = %q, want only IPv4 is supported", err.Error())
+	}
+}
+
 func TestParseErrors(t *testing.T) {
 	cases := [][]string{
 		nil,
