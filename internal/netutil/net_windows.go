@@ -31,8 +31,7 @@ func ListenReuseUDP(port int) (*net.UDPConn, error) {
 
 // SetMulticastInterface selects the outgoing interface.
 func SetMulticastInterface(conn *net.UDPConn, iface *net.Interface) error {
-	v4 := InterfaceIPv4(iface)
-	if v4 == nil {
+	if iface == nil {
 		return nil
 	}
 	raw, err := conn.SyscallConn()
@@ -41,8 +40,10 @@ func SetMulticastInterface(conn *net.UDPConn, iface *net.Interface) error {
 	}
 	var serr error
 	if err := raw.Control(func(fd uintptr) {
-		var addr [4]byte
-		copy(addr[:], v4)
+		// 0.x.x.x means interface index x. Unlike an address, the index stays
+		// valid when DHCP hands out a new address.
+		i := iface.Index
+		addr := [4]byte{0, byte(i >> 16), byte(i >> 8), byte(i)}
 		serr = syscall.Setsockopt(syscall.Handle(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, &addr[0], 4)
 	}); err != nil {
 		return err
