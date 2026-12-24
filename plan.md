@@ -278,3 +278,6 @@ docs/design.md               协议与记录格式说明
 - [x] M6-1 节点标识持久化（`--state-dir`）、启动快照、`ttl_ms`、改名清理旧记录、同机多进程共用同步端口
 - [x] M6-2 服务安装：systemd `StateDirectory`、Windows 计划任务无时限且自动拉起
 - [x] M6-3 同步通道使用所有选中网卡并跟随变化，两种模式共用网卡监控，启动时等待网卡
+- [x] M6-4 mDNS 兼容：缺失类型用 NSEC 应答、单播应答回显 ID 和问题、超长 `svc=` 分段
+- [x] M6-5 快照只由 3 个节点应答，不足时再问全部；`query` 收到应答即返回，`doctor` 并发检查
+- [x] M6-6 `--version` / `--help`，PR 自动检查（Linux、macOS、Windows）

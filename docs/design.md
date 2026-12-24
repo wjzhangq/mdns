@@ -77,8 +77,15 @@ platform-specific code lives.
   every other interface publishes the same resolved hostname.
 - Records use TTL 120s and are re-announced every 60s so OS resolver caches do
   not drop `<host>.local` while the daemon keeps running.
+- A query for a type the hostname does not have, such as AAAA, is answered with
+  an NSEC record listing only A, so resolvers that ask for both do not wait.
+- TXT strings hold 255 bytes. Longer `svc=` and `ports=` lists continue in
+  `svc2=`, `svc3=`, ... at item boundaries, and a port with more than 6 types is
+  repeated. Older readers see only the first string.
+- `mdns-cli` stops listening 100ms after the first answer to a name query.
 - Queries are answered multicast; queries from a non-5353 source port are
-  answered unicast. Answers include only the related additional records
+  answered unicast with the query's ID and question, no cache-flush bit and a
+  TTL of 10s (RFC 6762 section 6.7). Answers include only the related additional records
   (PTR → SRV/TXT → A/AAAA).
 
 ## Sync channel (port 5354, group 224.0.0.251, JSON)
@@ -87,12 +94,19 @@ Message `type` values:
 
 - `announce{origin, seq, entries}`: on start/change a burst of 3, then every
   `--sync-interval` (default 30s). `removed` is reserved for origin removal.
-- `snapshot_request{origin, reply_addr}`: sent multicast by `mdns-cli` or a new
+- `snapshot_request{origin, reply_addr, max_replies}`: sent multicast by `mdns-cli` or a new
   node. A starting node retries after 1s, 2s and 4s until one responder has
   delivered every chunk, and sets `origin` so that it does not answer itself.
   A node hears a request once per interface it uses and answers it once.
   Every service node replies unicast with its aggregated registry split into
-  `snapshot{origin, entries, chunk, chunks}` packets bounded to ~1200 bytes.
+  `snapshot{origin, entries, chunk, chunks}` packets bounded to ~1300 bytes.
+- `max_replies`: every node holds the whole registry, so clients and starting
+  nodes ask only 3 to answer. Each node ranks the live origins it has heard
+  announce from the requester's subnet by `sha256(reply_addr | origin)` and
+  answers when it is among the first 3; origins learned through `--peer` do not
+  count. The requester repeats the request without the field, which every node
+  answers, when nobody has finished after 300ms or when fewer nodes answered
+  than expected. Older versions ignore the field and always answer.
   Consumer nodes never reply.
 - `bye{origin}`: graceful shutdown; receivers drop entries of that origin.
 

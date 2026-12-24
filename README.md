@@ -87,7 +87,7 @@ mdns-cli query dev-01                # 也支持 dev-01.corp / 显示名称 / �
 mdns-cli query dev-01 --verify-ports # 从本机实际拨号复核
 mdns-cli query dev-01 --no-refresh   # 跳过标准 mDNS 刷新，仅查询
 mdns-cli monitor                     # 持续监控变化，表格随变更刷新
-mdns-cli doctor
+mdns-cli doctor                        # --iface 可指定检查的网卡
 ```
 
 `mdns-cli query` 在输出前会通过标准 mDNS（默认 5353，组播应答）刷新匹配主机的记录，并触发一次系统解析，让本机系统 mDNS 缓存尽快跟上；这只是 best-effort 刷新，不修改 hosts、不刷全局系统 DNS 缓存、不伪造记录，也不影响 `mdns-cli` 的无状态特性。`--no-refresh` 可跳过该步骤用于对比。
@@ -241,10 +241,12 @@ sudo ufw allow from 172.18.0.0/16 to 172.17.0.1 port 53   # 自定义网络，�
 
 ```bash
 make build          # 当前平台 -> bin/<os>-<arch>/
-make build-all      # darwin(arm64/amd64)、linux(amd64/arm64)、windows(amd64)
+make build-all      # darwin(arm64)、linux(amd64/arm64)、windows(amd64)
 make cross-check    # 三平台编译检查
 make test           # 单元与集成测试
 ```
+
+`mdnsd --version` / `mdns-cli --version` 显示版本：`make` 构建取自 `git describe`，Release 取自标签。
 
 或直接：
 
@@ -266,8 +268,9 @@ git push origin v1.0.0
 ## 目录结构
 
 ```
-cmd/mdnsd/       守护进程：serve / consume / service install|uninstall|status|restart|logs
+cmd/mdnsd/       守护进程入口：serve / consume / service install|uninstall|status|restart|logs
 cmd/mdns-cli/    客户端：list / query / monitor / doctor
+internal/daemon/ 守护进程运行逻辑：发布、消费、网卡监控、节点标识
 internal/config/ 命令行参数解析、主机名规整、服务类型校验
 internal/registry/ 注册表数据模型与合并、过期、冲突标记
 internal/mdns/   纯 Go mDNS 报文、responder、querier
@@ -281,6 +284,8 @@ internal/client/ 客户端查询逻辑、服务类型筛选、IP 可达性、mon
 internal/platform/ 网卡筛选、默认路由、按地址选网卡、解析提示（按 OS 分文件）
 internal/netutil/  socket 复用与组播出口（按 OS 分文件）
 internal/service/  系统服务安装（按 OS 分文件）
+internal/version/  版本号
+internal/testnet/  测试用网卡与网络命名空间
 docs/design.md   协议与记录格式
 ```
 
@@ -298,7 +303,7 @@ docs/design.md   协议与记录格式
 
 - mDNS 与同步协议默认信任局域网，同网段可伪造记录；v1 不做认证。
 - 公网/防火墙后无法从本机验证真实可达性：`open` 表示本机发布地址上可连，真实外部可达性请用 `mdns-cli query --verify-ports` 从其他节点复核。
-- 混跑旧版本节点时，旧节点转发快照可能丢弃服务类型字段，建议全网使用同一版本。
+- 混跑旧版本节点时，旧节点转发快照可能丢弃服务类型字段，建议全网使用同一版本。旧节点还会应答每一次快照请求，全部升级后才能得到完整的流量下降。
 - 公用网络下的 Windows 可能禁用 mDNS 解析：切换为专用网络，或设置注册表 `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\EnableMulticast=1`。
 - macOS 15 起，程序需要「本地网络」权限才能收发组播，否则发送时报 `no route to host`。从「终端」或 SSH 运行以及以 root 运行不受限制，但 `service install` 安装的 LaunchAgent 受限制：请在「系统设置 > 隐私与安全性 > 本地网络」中允许 `mdnsd`；列表里没有它时，可改为在「终端」中前台运行。日志中的组播自检告警会提示这个问题。
 - 组播需二层可达；Wi-Fi 客户端隔离或交换机 IGMP snooping 会阻断发现，可用 `mdns-cli doctor` 排查；跨网段用 `--peer`。
