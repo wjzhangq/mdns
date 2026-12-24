@@ -25,7 +25,7 @@ mDNS 是链路本地协议，**只有 `.local` 结尾的名字才被操作系统
 | Windows 10 1803+ | DNS Client 原生支持 `.local` 的 mDNS 解析，**网络须为「专用」配置文件**；公用网络被策略禁用时需一次性设置 `EnableMulticast=1` | 运行客户端不需要；改注册表那一步需要一次 |
 | Linux | `systemd-resolved`（`MulticastDNS=yes`）或 `nss-mdns`，视发行版配置 | 否（多数桌面发行版默认已启用其一） |
 
-因此：**规范主机名是 `<hostname>.local`**，注册成标准 mDNS 记录（`A/AAAA` + 反向 `PTR`）后系统自带解析器直接可解析，DNS 解析是默认能力，不需要用户额外操作。
+因此：**规范主机名是 `<hostname>.local`**，注册成标准 mDNS 记录（仅 IPv4 的 `A`，以及反向 `PTR`）后系统自带解析器直接可解析，DNS 解析是默认能力，不需要用户额外操作。
 
 ### 2.2 自定义域名/名称作为注册表字段，不写入非 `.local` mDNS 记录
 
@@ -90,7 +90,7 @@ type Entry struct {
     Origin      string       // 节点稳定 ID（持久化 UUID）
     Hostname    string       // 广播用主机名（配置值），规范名 = <Hostname>.local
     OSHostname  string       // 机器原始主机名（os.Hostname()），只读，供查询
-    IPs         []net.IP     // 本机发布的地址
+    IPs         []net.IP     // 本机发布的 IPv4 地址
     Domain      string       // 设定域名/别名，如 "dev-01.corp"（可空）
     DisplayName string       // 设定显示名称（可空）
     Ports       []PortStatus // 设定的 TCP 服务端口及其实际状态
@@ -113,7 +113,7 @@ type PortStatus struct {
 ### 端口状态模型（仅 TCP）
 
 - 端口写法：位置参数中每个元素是一个 TCP 端口号，如 `8080,3000`（不接受 UDP、不接受端口范围）。
-- daemon 每隔 `--port-check 15s` 探测一次：对每个端口尝试连接**本机发布的对外 IP**（各合格网卡的地址）的 `<port>`（超时 200ms）；**只监听 127.0.0.1 不算开放**，必须能从对外地址连上才记为 `open`，否则 `closed`；结果记 `CheckedAt`。
+- daemon 每隔 `--port-check 15s` 探测一次：对每个端口尝试连接**本机发布的对外 IPv4**（各合格网卡的 IPv4 地址）的 `<port>`（超时 200ms）；**只监听 127.0.0.1 不算开放**，必须能从对外地址连上才记为 `open`，否则 `closed`；结果记 `CheckedAt`。
 - 端口状态变化（open↔closed）立即 `Seq++` 并重发 Announce；`TXT` 里携带紧凑摘要 `ports=8080:o,3000:c`。
 - 状态是节点**本地自检**结果，最长滞后一个探测周期；`mdns-cli query --verify-ports` 可额外从客户端实际连接一次做端到端比对。
 
@@ -129,7 +129,7 @@ mdnsd <hostname> [port1,port2,...] [flags]
 flags:
   --name string           显示名称
   --domain string         设定域名/别名
-  --ip strings            静态 IP（默认自动探测）
+  --ip strings            静态 IPv4（默认自动探测；IPv6 报错 only IPv4 is supported）
   --iface strings         指定网卡（默认自动筛选）
   --sync-interval 30s     公告周期
   --port-check 15s        端口探测周期
@@ -143,7 +143,7 @@ flags:
 
 ### 5.2 网卡选择与主动检查（`internal/platform`）
 
-- 枚举 `net.Interfaces()`，只保留：`Up`、非回环、`FlagMulticast`、至少有一个非 link-local 的单播地址（过滤 `169.254.0.0/16`、`fe80::/10`）。
+- 枚举 `net.Interfaces()`，只保留：`Up`、非回环、`FlagMulticast`、至少有一个可路由的 IPv4 单播地址（过滤 `169.254.0.0/16` 与全部 IPv6）。
 - **主动屏蔽虚拟网卡**（按名称与特征）：
   - 名称模式：`lo*`、`docker*`、`br-*`、`veth*`、`virbr*`、`vmnet*`、`vboxnet*`、`utun*`、`tun*`、`tap*`、`wg*`、`zt*`、`tailscale*`、`podman*`、`cni*`、`flannel*`、`Hyper-V Virtual*` 等；
   - 特征：`FlagPointToPoint` 且仅有一个 /32 地址的隧道接口、无 MAC 地址的接口、仅含 link-local 的接口。
@@ -155,19 +155,19 @@ flags:
 
 ### 5.3 mDNS 发布与查询（`internal/mdns`）
 
-- 纯 Go UDP 组播 responder（无 cgo）：监听 `:5353`，`SO_REUSEADDR` / `SO_REUSEPORT`，按网卡加入 IPv4 `224.0.0.251` 与 IPv6 `ff02::fb`。
+- 纯 Go UDP 组播 responder（无 cgo）：监听 `:5353`，`SO_REUSEADDR` / `SO_REUSEPORT`，按网卡加入 IPv4 `224.0.0.251`。
 - 发布记录：
-  - `A` / `AAAA` `<host>.local`（多网卡逐接口发布；含逆向 `PTR`）
+  - `A` `<host>.local`（仅 IPv4；多网卡逐接口发布；含逆向 `PTR`）
   - `PTR _mdnsreg._udp.local` → `<instance>._mdnsreg._udp.local`
   - `SRV <instance>` → `<host>.local:<sync-port>`
   - `TXT`：`id=<origin>`、`os=<osHostname>`、`name=<displayName>`、`domain=<domain>`、`ports=<compact>`、`ver=<seq>`
 - 启动时 RFC 6762 probing（3 次）；同名冲突自动加后缀 `-2`，实际使用的主机名回写注册表（原始 `OSHostname` 保持不变）。
-- 查询器：`A` 查询与 `PTR _mdnsreg._udp.local` 浏览，带 known-answer 抑制，收集 1–2s 窗口。
+- 查询器：只做 `A`（IPv4）查询，以及 `PTR _mdnsreg._udp.local` 浏览，带 known-answer 抑制，收集 1–2s 窗口。
 - 平台适配：定义 `Publisher` 接口；默认各平台纯 Go 实现。macOS 若实测与 `mDNSResponder` 发布/探测冲突，再加 `dns_sd.h` cgo 后端，接口不变。
 
 ### 5.4 节点间同步（`internal/sync`）
 
-- 传输：组播 `224.0.0.251:5354`（IPv6 `ff02::fb:5354`），JSON 报文，单包控制在 MTU 内，超长分片（阶段二可换 protobuf）。
+- 传输：组播 `224.0.0.251:5354`（IPv4），JSON 报文，单包控制在 MTU 内，超长分片（阶段二可换 protobuf）。
 - 报文：
   - `Announce{Origin, Seq, Entries, Removed}`：启动/任何变更（端口状态、IP）立即连发 3 次，之后每 30s 广播增量。
   - `SnapshotRequest{}`：新设备或 `mdns-cli list/query` 组播发出；各服务节点把自己聚合后的完整注册表以 `Snapshot{Origin, Chunk i/n, Entries}` 单播回请求者。消费模式节点**不响应**。

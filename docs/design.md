@@ -15,10 +15,11 @@ platform-specific code lives.
     memory only**. Never publishes and never answers snapshot requests.
   - Keeps this host's system mDNS cache warm (`internal/refresh`): new or
     changed hosts are queried immediately, every host is re-queried every 60s,
-    at most 32 hosts per 1s tick. Questions are batched A/AAAA queries
-    (~1200-byte packets) sent from source port 5353, so answers come back
-    multicast and the OS responder caches them; each host is also looked up
-    through the OS resolver. Only new/changed results are logged.
+    at most 32 hosts per 1s tick. Questions are batched A queries for IPv4
+    (~1200-byte packets, one question per name) sent from source port 5353, so
+    answers come back multicast and the OS responder caches them; each host is
+    also looked up through the OS resolver, which keeps only IPv4. Only
+    new/changed results are logged.
   - `--proxy-publish` (requires `--peer`): see "Cross-subnet".
 - Both modes serve a read-only status line on TCP `127.0.0.1:<sync-port>`
   (`internal/status`): `{mode, hostname, pid, started_at, hosts, conflicts,
@@ -35,12 +36,13 @@ platform-specific code lives.
   (ignored while it is running).
 - Interface/address narrowing: `--iface` picks explicit interfaces (virtual-name
   filtering is skipped for explicit names); `--ip` restricts published
-  addresses and must be assigned to the selected interface(s). With only
-  `--ip`, the owning interface(s) are chosen.
+  addresses to those IPv4 addresses and must be assigned to the selected
+  interface(s). An IPv6 value is rejected (`only IPv4 is supported`). With only
+  `--ip`, the owning interface(s) are chosen. Published addresses are IPv4 only.
 - `mdns-cli list|query|monitor|doctor` — stateless foreground client. Works
   without a local daemon and is never installed as a system service (only
   `mdnsd` is).
-  - `query` first sends a standard mDNS query for each matched `<host>.local`
+  - `query` first sends a standard mDNS A query (IPv4) for each matched `<host>.local`
     (source port 5353, so answers are multicast and the system responder can
     refresh its cache), then performs a system lookup before printing;
     `--no-refresh` skips this. It never flushes global caches, edits hosts, or
@@ -66,7 +68,7 @@ platform-specific code lives.
 
 | Type | Name | Data |
 |---|---|---|
-| A / AAAA | `<hostname>.local` | Published interface addresses |
+| A | `<hostname>.local` | Published IPv4 addresses |
 | PTR | `_mdnsreg._udp.local` | `<hostname>._mdnsreg._udp.local` |
 | SRV | `<hostname>._mdnsreg._udp.local` | `<hostname>.local`, sync port |
 | TXT | `<hostname>._mdnsreg._udp.local` | `id=`, `os=`, `name=`, `domain=`, `ports=8080:o,3000:c` (legacy), `svc=8080:openai-compatible+http:o,3000::c`, `ver=` |
@@ -88,7 +90,7 @@ platform-specific code lives.
 - Queries are answered multicast; queries from a non-5353 source port are
   answered unicast with the query's ID and question, no cache-flush bit and a
   TTL of 10s (RFC 6762 section 6.7). Answers include only the related additional records
-  (PTR → SRV/TXT → A/AAAA).
+  (PTR → SRV/TXT → A).
 
 ## Sync channel (port 5354, group 224.0.0.251, JSON)
 
@@ -171,7 +173,7 @@ sync port:
 peer-learned hosts on its link so system resolvers there can resolve them.
 A host is proxied only if none of its IPs is inside any local interface
 subnet and no conflicting claim has an on-link IP; at most 64 hosts. Records
-are the normal A/AAAA/PTR/SRV/TXT set with the remote IPs and
+are the normal A/PTR/SRV/TXT set with the remote IPv4 addresses and
 `TXT via=<proxy origin>`; IP changes re-announce, removal sends goodbye. Only
 sync-learned entries are proxied (never mDNS observations), so facing
 proxies cannot loop.
@@ -242,6 +244,7 @@ No resolver, firewall or Docker settings are changed. Docker inheritance is unve
 
 1. Skip down, loopback, non-multicast, link-local-only, and virtual interfaces
    (name patterns in `internal/platform/platform.go` plus OS-specific patterns).
+   Only routable IPv4 unicast addresses are kept.
 2. Prefer the interface holding the default route; otherwise the first eligible.
 3. `--iface` overrides auto selection.
 4. With no usable interface at startup, both modes log the reason once and retry
