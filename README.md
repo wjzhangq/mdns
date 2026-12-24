@@ -46,7 +46,7 @@ mdnsd consume --iface en0     # 指定网卡
 
 消费节点的意义是让**本机**直接使用 `.local` 域名：
 
-- 注册表里出现新主机或 IP 变化时，立即用标准 mDNS（源端口 5353，组播应答）批量发出 A/AAAA 查询，系统 responder（Bonjour / systemd-resolved / Windows DNS Client）随之缓存应答；再触发一次系统解析。
+- 注册表里出现新主机或 IP 变化时，立即用标准 mDNS（源端口 5353，组播应答）批量发出 A 查询（只查 IPv4），系统 responder（Bonjour / systemd-resolved / Windows DNS Client）随之缓存应答；再触发一次系统解析（只保留 IPv4）。
 - 之后每 60s 对全部主机续期一次（每秒最多 32 个主机），避免系统缓存过期。
 - 只在新增或变化时写日志，例如 `refresh: dev-01.local -> [192.168.1.20]`。
 - 本机 `127.0.0.1:<sync-port>`（TCP）提供只读状态，`mdns-cli doctor` 用它显示 “Local daemon”。
@@ -88,7 +88,7 @@ mdns-cli monitor                     # 持续监控变化，表格随变更刷�
 mdns-cli doctor
 ```
 
-`mdns-cli query` 在输出前会通过标准 mDNS（默认 5353，组播应答）刷新匹配主机的记录，并触发一次系统解析，让本机系统 mDNS 缓存尽快跟上；这只是 best-effort 刷新，不修改 hosts、不刷全局系统 DNS 缓存、不伪造记录，也不影响 `mdns-cli` 的无状态特性。`--no-refresh` 可跳过该步骤用于对比。
+`mdns-cli query` 在输出前会通过标准 mDNS（默认 5353，组播应答）刷新匹配主机的 A 记录（IPv4），并触发一次系统解析，让本机系统 mDNS 缓存尽快跟上；这只是 best-effort 刷新，不修改 hosts、不刷全局系统 DNS 缓存、不伪造记录，也不影响 `mdns-cli` 的无状态特性。`--no-refresh` 可跳过该步骤用于对比。
 
 `mdns-cli monitor` 是前台只读监控：启动时拉一次快照，之后监听同步通道的 `announce` / `bye` 实时捕获新增、IP/服务/端口状态变化和移除，并默认每 30s 重新对账一次防止丢包漏变更；表格带 `UPDATED` 列（条目的更新时间），仅在有内容变化时重绘（`--interval` 可调对账周期，默认监控全部节点，也支持 `--type` / `--open` / `--domain` 过滤）。不做 JSON 流输出。
 
@@ -101,7 +101,7 @@ mdns-cli doctor
 | `PORT` | 服务 TCP 端口（端口只用于确认服务存在） |
 | `SERVICE` | 服务类型，未标注为 `-` |
 | `STATE` | `open` / `closed`（端口是否打开）；主机名有冲突时追加 `CONFLICT` |
-| `IP` | 对外发布的地址，按本机可达性排序并标记 |
+| `IP` | 对外发布的 IPv4 地址，按本机可达性排序并标记 |
 | `UPTIME` | 该节点 `mdnsd` 已运行时长 |
 
 **多 IP 可达性**：一台主机可能发布多个地址（有线 + Wi-Fi、多网卡），`list` 默认从本机对每个 IP 拨该主机最多 2 个 `open` 端口（单次 300ms，总预算 2s，并发 32），可达的 IP 排在前面：
@@ -140,7 +140,7 @@ mdns-cli doctor
 |---|---|
 | `--host <label>` | 主机名标签，可选；缺省取 `os.Hostname()`，转小写、非法字符替换为 `-`、去掉首尾 `-`、截断到 63 字符。规整后为空时报错，需显式指定 |
 | `--iface <name>` | 物理网卡，可重复或逗号分隔；缺省自动筛选承载默认路由的网卡并排除 docker、veth、bridge、utun、tailscale 等虚拟网卡。显式指定时允许非白名单接口，但仍须 up 且有可用地址 |
-| `--ip <addr>` | 只发布这些网卡地址，可重复；必须属于所选网卡（只给 `--ip` 时自动选择拥有该地址的网卡）。缺省发布所选网卡全部可用地址 |
+| `--ip <addr>` | 只发布这些 IPv4 地址，可重复；IPv6 会报错（`only IPv4 is supported`）。必须属于所选网卡（只给 `--ip` 时自动选择拥有该地址的网卡）。缺省发布所选网卡全部可用 IPv4 地址 |
 | `--service <spec>` | 可重复：`<port>[:<type>[,<type>...]]`，例如 `8080:openai-compatible`、`8080:http,openai-compatible`、`22`（无类型） |
 | `--name` | 显示名称 |
 | `--domain` | 域名 |

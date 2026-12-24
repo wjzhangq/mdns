@@ -6,6 +6,26 @@ import (
 	"time"
 )
 
+func TestApplyDropsNonIPv4AndKeepsHost(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now()
+	if !r.Apply(Entry{
+		Origin:   "o1",
+		Hostname: "dev-01",
+		IPs:      []net.IP{net.ParseIP("fd20::1"), net.ParseIP("192.168.1.20")},
+		Seq:      1,
+	}, now) {
+		t.Fatal("snapshot that mixes IPv4 and fd20 should be applied")
+	}
+	got := r.Find("dev-01")
+	if len(got) != 1 || got[0].Hostname != "dev-01" {
+		t.Fatalf("host entry = %+v", got)
+	}
+	if len(got[0].IPs) != 1 || got[0].IPs[0].String() != "192.168.1.20" || got[0].IPs[0].To4() == nil {
+		t.Fatalf("ips = %v, want only 192.168.1.20", got[0].IPs)
+	}
+}
+
 func TestApplySeqAndConflict(t *testing.T) {
 	r := New(time.Minute)
 	now := time.Now()

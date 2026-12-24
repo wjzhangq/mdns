@@ -105,6 +105,42 @@ func TestSendQuestionsTriggersMulticastAnswer(t *testing.T) {
 	}
 }
 
+func TestPublishedNameHasNoAAAA(t *testing.T) {
+	r := &Responder{
+		cfg: ResponderConfig{
+			IPs: []net.IP{
+				net.ParseIP("192.0.2.55"),
+				net.ParseIP("fd20::1"),
+			},
+			SyncPort: 5354,
+		},
+		hostname: "dev-01",
+	}
+	r.records = r.buildRecords([]string{"id=abc"})
+	var aRecords int
+	for _, rec := range r.records {
+		if rec.Type == TypeAAAA {
+			t.Fatalf("published records include AAAA: %+v", rec)
+		}
+		if rec.Name != "dev-01.local" {
+			continue
+		}
+		if rec.Type != TypeA {
+			t.Fatalf("published name has non-A record: %+v", rec)
+		}
+		aRecords++
+		if ParseIP(rec).String() != "192.0.2.55" {
+			t.Fatalf("A record = %v", ParseIP(rec))
+		}
+	}
+	if aRecords != 1 {
+		t.Fatalf("A records for published name = %d, want 1", aRecords)
+	}
+	if got := r.match([]Question{{Name: "dev-01.local", Type: TypeAAAA, Class: ClassIN}}); len(got) != 0 {
+		t.Fatalf("AAAA query returned records: %+v", got)
+	}
+}
+
 func TestMatchReturnsOnlyRelevantRecords(t *testing.T) {
 	r := &Responder{
 		cfg: ResponderConfig{
