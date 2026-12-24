@@ -134,6 +134,60 @@ mdns-cli doctor
 
 `mdns-cli doctor` 在本机组播自检正常、却没有任何节点应答时，提示常见原因：AP/客户端隔离、IGMP snooping 缺少 querier、节点在其他网段（改用 `--peer`）。
 
+## Docker 容器（`--docker`）
+
+容器默认解析不了 `.local`。在 Linux 宿主机上给 `serve` 或 `consume` 加 `--docker`，`mdnsd` 就会在 `docker0` 的地址上为容器提供 DNS，默认 bridge 网络和自定义 bridge 网络都能用：
+
+```bash
+sudo mdnsd consume --docker            # 或 mdnsd serve --docker ...
+sudo mdnsd service install -- consume --docker
+```
+
+然后让容器使用这个地址（下面以常见的 `172.17.0.1` 为例，实际地址见 `mdnsd` 日志或 `mdnsd service status`），三选一。
+
+所有容器：写入 `/etc/docker/daemon.json`，再重启 Docker。
+
+```json
+{"dns": ["172.17.0.1"]}
+```
+
+单个容器：
+
+```bash
+docker run --rm --dns 172.17.0.1 alpine getent hosts dev-01.local
+```
+
+compose 服务：
+
+```yaml
+services:
+  app:
+    dns: 172.17.0.1
+```
+
+解析规则：
+
+- 注册表里的主机（即运行 `mdnsd serve` 的节点）返回 IPv4 地址，TTL 10 秒。
+- 其他 `.local` 名字（打印机、NAS 等没有运行 `mdnsd` 的设备）返回不存在，不会发 mDNS 查询，也不会转发给上游。`--domain` 与显示名称同样不解析。
+- 其余域名转发给宿主机 `/etc/resolv.conf` 里的 DNS 服务器。
+
+`mdnsd` 不修改宿主机的 DNS 配置，也不修改 Docker 配置。只应答来自容器网桥的查询，局域网设备无法使用。Docker 可以晚于 `mdnsd` 启动，`docker0` 出现后会自动开始监听。
+
+限制：
+
+- **`mdnsd` 停止时，使用它的容器会失去全部 DNS**，不只是 `.local`。建议装成系统服务。
+- 不要再配置第二个 DNS 服务器：有些镜像会同时查询所有服务器，`.local` 会随机解析失败。
+- 如果公司内网把 `.local` 用作普通域名（例如 AD 域），使用此 DNS 的容器将无法解析这些名字。
+- 只支持 Linux 上的 Docker Engine。Docker Desktop、rootless、`--internal` 网络、macvlan / ipvlan 不支持；`--network host` 的容器直接使用宿主机的解析，不需要此功能。
+- 监听 53 端口需要 root 或 `CAP_NET_BIND_SERVICE`。`docker0` 地址的 53 端口已被其他程序（如 dnsmasq）占用时无法启动，日志会给出原因。
+
+排查：`mdns-cli doctor` 的 `Docker DNS` 行会显示监听状态和 `daemon.json` 的问题。手动测试要在容器里进行，在宿主机上直接查询 `172.17.0.1` 会被拒绝。启用了 ufw 时需放行容器网段，例如：
+
+```bash
+sudo ufw allow in on docker0 to 172.17.0.1 port 53
+sudo ufw allow from 172.18.0.0/16 to 172.17.0.1 port 53   # 自定义网络，换成实际网段
+```
+
 ## mdnsd serve 参数
 
 | 参数 | 说明 |
@@ -150,8 +204,9 @@ mdns-cli doctor
 | `--state-dir` | 状态目录（节点 origin 持久化） |
 | `--peer <host[:port]>` | 其他网段的服务节点，可重复或逗号分隔；`serve` / `consume` 均可用，见「跨网段」 |
 | `--log-file <path>` | 日志同时写入文件（10MB 轮转）；`serve` / `consume` 均可用 |
+| `--docker` | 为 Docker 容器提供 DNS，默认关闭，仅 Linux；`serve` / `consume` 均可用，见「Docker 容器」 |
 
-`mdnsd consume` 接受 `--iface`、`--group` / `--mdns-port` / `--sync-port`、`--sync-interval`、`--state-dir`、`--peer`、`--log-file`，以及仅消费模式可用的 `--proxy-publish`（需配合 `--peer`）。
+`mdnsd consume` 接受 `--iface`、`--group` / `--mdns-port` / `--sync-port`、`--sync-interval`、`--state-dir`、`--peer`、`--log-file`、`--docker`，以及仅消费模式可用的 `--proxy-publish`（需配合 `--peer`）。
 
 服务类型约定：
 
@@ -218,6 +273,7 @@ internal/sync/   节点同步通道（Announce / Snapshot / Bye）与 --peer 单
 internal/ports/  TCP 端口探测
 internal/refresh/ 消费模式刷新本机系统 mDNS 缓存
 internal/proxy/  consume --proxy-publish 代理发布
+internal/dockerdns/ --docker 容器 DNS（仅 Linux 可用）
 internal/status/ 本机回环状态端点
 internal/client/ 客户端查询逻辑、服务类型筛选、IP 可达性、monitor
 internal/platform/ 网卡筛选、默认路由、按地址选网卡、解析提示（按 OS 分文件）

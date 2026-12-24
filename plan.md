@@ -33,7 +33,7 @@ mDNS 是链路本地协议，**只有 `.local` 结尾的名字才被操作系统
 
 - 域名/名称只存在注册表、节点同步报文和 `.local` 服务实例的 `TXT` 里（供发现）。
 - `mdns-cli query <域名|名称|主机名>` 查注册表映射到规范主机名/IP 并返回。
-- **不提供**本地 DNS 代理，**不写** hosts 文件（已明确排除）；非 `.local` 名字只通过 `mdns-cli` 解析。
+- **不为宿主机提供**本地 DNS 代理，**不写** hosts 文件（已明确排除）；唯一例外是 `--docker` 模式，仅为 Docker 容器提供 DNS（见 README「Docker 容器」），且同样不解析自定义域名；非 `.local` 名字只通过 `mdns-cli` 解析。
 
 ### 2.3 单网段为什么还要节点同步
 
@@ -49,7 +49,7 @@ mDNS 是链路本地协议，**只有 `.local` 结尾的名字才被操作系统
 | A. `.local` + 系统原生 mDNS | 否（Windows 公用网络需一次性设置） | 是 | **默认** |
 | B. 客户端进程内 mDNS 解析 | 否 | 否（仅本工具） | **兜底**，`query` 始终可用 |
 
-本地 DNS 代理、写 hosts 两种高权限方案**完全不考虑**。`doctor` 逐项检测 A/B 两条路径并给出修复提示。
+宿主机的本地 DNS 代理、写 hosts 两种高权限方案**完全不考虑**；`--docker` 模式只服务容器，不改变宿主机的解析。`doctor` 逐项检测 A/B 两条路径并给出修复提示。
 
 ---
 
@@ -240,7 +240,7 @@ docs/design.md               协议与记录格式说明
 - **安全**：mDNS/同步默认信任局域网；v1 不做认证，后续可加同步通道 HMAC。
 - **与系统 responder 共存**：macOS `mDNSResponder`、Windows DNS Client 也占用 5353；实测冲突则 macOS 切 DNSSD 后端。
 - **端口状态为本地自检**：只探测本机对外 IP，最长滞后一个探测周期；远程真实可达性用 `query --verify-ports` 验证。
-- **非 `.local` 域名**：系统不为其发 mDNS 查询，只能由 `mdns-cli` 解析（已排除 DNS 代理与 hosts 方案）。
+- **非 `.local` 域名**：系统不为其发 mDNS 查询，只能由 `mdns-cli` 解析（已排除宿主机 DNS 代理与 hosts 方案，`--docker` 的容器 DNS 也不解析）。
 
 ---
 

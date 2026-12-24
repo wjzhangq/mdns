@@ -22,7 +22,7 @@ platform-specific code lives.
   - `--proxy-publish` (requires `--peer`): see "Cross-subnet".
 - Both modes serve a read-only status line on TCP `127.0.0.1:<sync-port>`
   (`internal/status`): `{mode, hostname, pid, started_at, hosts, conflicts,
-  peers, proxied}`. `mdnsd service status` and `mdns-cli doctor` read it.
+  peers, proxied, docker_dns}`. `mdnsd service status` and `mdns-cli doctor` read it.
 - `mdnsd service install|uninstall|status|restart|logs` manages the OS
   service (systemd / launchd LaunchAgent / scheduled task). Logs: journald,
   `~/Library/Logs/mdnsd.log`, `%ProgramData%\mdnsd\mdnsd.log`; `--log-file`
@@ -135,6 +135,30 @@ are the normal A/AAAA/PTR/SRV/TXT set with the remote IPs and
 `TXT via=<proxy origin>`; IP changes re-announce, removal sends goodbye. Only
 sync-learned entries are proxied (never mDNS observations), so facing
 proxies cannot loop.
+
+## Container DNS (`--docker`)
+
+`internal/dockerdns` runs in either mode on Linux and serves DNS (UDP and TCP
+port 53) on the IPv4 address of `docker0`. Containers on the default bridge
+query it directly; on user-defined networks Docker's embedded DNS forwards to
+it.
+
+- The address is polled every 2s, so Docker may start later, restart, or change
+  the address. Bind failures are logged once per change and exposed as
+  `docker_dns{listen, error}` in the status line.
+- `<host>.local` is answered from the registry by hostname only, with TTL 10s.
+  Known hosts get an immediate empty NOERROR for AAAA and other types, because
+  resolvers that wait for both A and AAAA would otherwise stall. Unknown
+  `.local` names get NXDOMAIN; they are never sent to mDNS or upstream.
+- `--domain`, display names, and OS hostnames are not resolved: nodes choose
+  them freely, so a LAN node could otherwise claim a public name.
+- Other names go to the servers in the host's `/etc/resolv.conf` (first 3, own
+  address excluded). SERVFAIL/REFUSED moves on at once, silence starts the next
+  server after 1s, and the total is 3.5s, below the embedded DNS's 4s timeout.
+- Only sources inside the subnet of a bridge whose ports are all `veth*` are
+  served. A bridge with a NIC, bond, VLAN, or tap port may reach the LAN.
+- mdnsd never edits `daemon.json` or the host's DNS settings. `mdns-cli doctor`
+  compares `daemon.json` with what the daemon serves.
 
 ## Services and port status
 
