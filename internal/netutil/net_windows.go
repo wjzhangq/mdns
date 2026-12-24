@@ -49,3 +49,9 @@ func SetMulticastInterface(conn *net.UDPConn, iface *net.Interface) error {
 	}
 	return serr
 }
+
+// ListenGroupOnly joins the multicast group addr on iface. Windows cannot bind
+// a socket to a group address, so unlike on Unix it also receives unicast.
+func ListenGroupOnly(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, error) {
+	return net.ListenMulticastUDP("udp4", iface, addr)
+}

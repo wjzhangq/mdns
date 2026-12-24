@@ -26,6 +26,21 @@ type chunkProgress struct {
 	got    map[int]bool
 }
 
+// trackChunk records one snapshot packet and reports whether its responder has
+// now delivered every chunk.
+func trackChunk(progress map[string]*chunkProgress, m Message) bool {
+	if m.Chunks <= 0 {
+		return false
+	}
+	pr := progress[m.Origin]
+	if pr == nil || pr.chunks != m.Chunks {
+		pr = &chunkProgress{chunks: m.Chunks, got: map[int]bool{}}
+		progress[m.Origin] = pr
+	}
+	pr.got[m.Chunk] = true
+	return len(pr.got) >= pr.chunks
+}
+
 // Message is the wire format of the peer sync channel.
 type Message struct {
 	Type      string           `json:"type"`
@@ -38,30 +53,55 @@ type Message struct {
 	Chunks    int              `json:"chunks,omitempty"`
 }
 
-// Transport is a multicast socket dedicated to the sync channel.
+// Transport is a multicast socket dedicated to the sync channel on one
+// interface.
 type Transport struct {
+	iface *net.Interface
 	conn  *net.UDPConn
 	send  *net.UDPConn
 	group *net.UDPAddr
 }
 
+// NewTransport opens the transport of a service node, which also receives
+// unicast snapshot requests and announces on the sync port.
 func NewTransport(iface *net.Interface, group string, port int) (*Transport, error) {
 	gaddr := &net.UDPAddr{IP: net.ParseIP(group), Port: port}
 	conn, err := net.ListenMulticastUDP("udp4", iface, gaddr)
+	return newTransport(iface, gaddr, conn, err)
+}
+
+// NewPassiveTransport opens a transport that only hears multicast. Processes
+// that never answer requests must use it, so they do not take unicast requests
+// away from a service node on the same host.
+func NewPassiveTransport(iface *net.Interface, group string, port int) (*Transport, error) {
+	gaddr := &net.UDPAddr{IP: net.ParseIP(group), Port: port}
+	conn, err := netutil.ListenGroupOnly(iface, gaddr)
+	return newTransport(iface, gaddr, conn, err)
+}
+
+func newTransport(iface *net.Interface, gaddr *net.UDPAddr, conn *net.UDPConn, err error) (*Transport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sync listen on %s: %w", iface.Name, err)
 	}
-	send, err := net.ListenUDP("udp4", nil)
+	send, err := newSender(iface)
 	if err != nil {
 		conn.Close()
+		return nil, err
+	}
+	return &Transport{iface: iface, conn: conn, send: send, group: gaddr}, nil
+}
+
+// newSender opens a socket whose multicasts leave through iface.
+func newSender(iface *net.Interface) (*net.UDPConn, error) {
+	send, err := net.ListenUDP("udp4", nil)
+	if err != nil {
 		return nil, fmt.Errorf("sync send socket: %w", err)
 	}
 	if err := netutil.SetMulticastInterface(send, iface); err != nil {
 		send.Close()
-		conn.Close()
 		return nil, fmt.Errorf("select multicast interface %s: %w", iface.Name, err)
 	}
-	return &Transport{conn: conn, send: send, group: gaddr}, nil
+	return send, nil
 }
 
 func (t *Transport) SendMulticast(m Message) error {
@@ -245,7 +285,7 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 				newer = e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin)
 			}
 			if newer {
-				e.ExpiresAt = now.Add(90 * time.Second)
+				e.ExpiresAt = now.Add(e.TTL(90 * time.Second))
 				merged[e.Hostname] = e
 			}
 		}
@@ -253,18 +293,11 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		// delivered all of its chunks (and every asked peer has answered)
 		// only wait a short grace window for other responders instead of
 		// blocking for the full timeout.
-		if pr := progress[m.Origin]; m.Chunks > 0 {
-			if pr == nil || pr.chunks != m.Chunks {
-				pr = &chunkProgress{chunks: m.Chunks, got: map[int]bool{}}
-				progress[m.Origin] = pr
-			}
-			pr.got[m.Chunk] = true
-			if len(pr.got) >= pr.chunks {
-				delete(pending, src.IP.String())
-				if len(pending) == 0 {
-					if t := now.Add(200 * time.Millisecond); t.Before(deadline) {
-						deadline = t
-					}
+		if trackChunk(progress, m) {
+			delete(pending, src.IP.String())
+			if len(pending) == 0 {
+				if t := now.Add(200 * time.Millisecond); t.Before(deadline) {
+					deadline = t
 				}
 			}
 		}
@@ -312,16 +345,23 @@ func withClaims(e registry.Entry, byOrigin map[string]registry.Claim) registry.E
 }
 
 func sendLinkRequest(iface *net.Interface, group string, port int, replyConn *net.UDPConn) error {
-	tr, err := NewTransport(iface, group, port)
+	send, err := newSender(iface)
 	if err != nil {
 		return err
 	}
-	defer tr.Close()
-	replyAddr := localReplyAddr(iface, replyConn.LocalAddr().(*net.UDPAddr).Port)
-	if err := tr.SendMulticast(Message{Type: TypeSnapshotRequest, ReplyAddr: replyAddr}); err != nil {
+	tr := &Transport{iface: iface, send: send, group: &net.UDPAddr{IP: net.ParseIP(group), Port: port}}
+	defer send.Close()
+	if err := tr.requestSnapshot("", replyConn); err != nil {
 		return fmt.Errorf("send snapshot request: %w", err)
 	}
 	return nil
+}
+
+// requestSnapshot asks every node on the link to reply to replyConn. A node
+// passes its own origin so that it does not answer itself.
+func (t *Transport) requestSnapshot(origin string, replyConn *net.UDPConn) error {
+	replyAddr := localReplyAddr(t.iface, replyConn.LocalAddr().(*net.UDPAddr).Port)
+	return t.SendMulticast(Message{Type: TypeSnapshotRequest, Origin: origin, ReplyAddr: replyAddr})
 }
 
 func localReplyAddr(iface *net.Interface, port int) string {

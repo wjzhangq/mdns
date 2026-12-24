@@ -264,7 +264,7 @@ func (s *monitorState) removeOrigin(origin string, now time.Time) []MonitorEvent
 func (s *monitorState) expire(now time.Time) []MonitorEvent {
 	var events []MonitorEvent
 	for host, te := range s.entries {
-		if now.Sub(te.seenAt) >= s.ttl {
+		if now.Sub(te.seenAt) >= te.entry.TTL(s.ttl) {
 			events = append(events, MonitorEvent{At: now, Kind: ChangeRemoved, Entry: te.entry.Clone()})
 			delete(s.entries, host)
 		}
@@ -301,7 +301,7 @@ func Watch(ctx context.Context, opt Options, wopt WatchOptions, onChange func(Mo
 	if wopt.TTL <= 0 {
 		wopt.TTL = 90 * time.Second
 	}
-	tr, err := sync.NewTransport(opt.Iface, opt.Group, opt.SyncPort)
+	tr, err := sync.NewPassiveTransport(opt.Iface, opt.Group, opt.SyncPort)
 	if err != nil {
 		return err
 	}

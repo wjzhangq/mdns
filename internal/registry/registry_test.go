@@ -2,6 +2,7 @@ package registry
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -256,5 +257,74 @@ func TestLookupMatchesOnlyLiveHostnames(t *testing.T) {
 	}
 	if _, ok := r.Lookup("dev-01", now.Add(2*time.Minute)); ok {
 		t.Error("expired entry returned")
+	}
+}
+
+func TestEntryTTLOverridesReceiver(t *testing.T) {
+	now := time.Now()
+	r := New(90 * time.Second)
+	slow := Entry{Origin: "slow", Hostname: "slow", Seq: 1, TTLMs: (9 * time.Minute).Milliseconds()}
+	quick := Entry{Origin: "quick", Hostname: "quick", Seq: 1, TTLMs: (15 * time.Second).Milliseconds()}
+	legacy := Entry{Origin: "legacy", Hostname: "legacy", Seq: 1}
+	for _, e := range []Entry{slow, quick, legacy} {
+		r.Apply(e, now)
+	}
+	names := func(at time.Duration) string {
+		r.Expire(now.Add(at))
+		var out []string
+		for _, e := range r.List() {
+			out = append(out, e.Hostname)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := names(20 * time.Second); got != "legacy,slow" {
+		t.Errorf("after 20s: %s", got)
+	}
+	// A relay running an older version drops ttl_ms; the known value stays.
+	stripped := slow
+	stripped.TTLMs = 0
+	if !r.Touch(stripped, now.Add(60*time.Second)) {
+		t.Error("repeated entry not refreshed")
+	}
+	if got := names(8 * time.Minute); got != "slow" {
+		t.Errorf("after 8m: %s", got)
+	}
+	if got := names(11 * time.Minute); got != "" {
+		t.Errorf("after 11m: %s", got)
+	}
+}
+
+func TestEntryTTLIsBounded(t *testing.T) {
+	for ms, want := range map[int64]time.Duration{0: time.Minute, -5: time.Minute, 1: MinTTL, 1 << 62: maxTTL, 60_000: time.Minute} {
+		if got := (Entry{TTLMs: ms}).TTL(time.Minute); got != want {
+			t.Errorf("ttl_ms %d = %v, want %v", ms, got, want)
+		}
+	}
+}
+
+func TestSlowClaimantsStayConflicted(t *testing.T) {
+	now := time.Now().Add(-4 * time.Minute)
+	r := New(90 * time.Second)
+	ttl := (9 * time.Minute).Milliseconds()
+	r.Apply(Entry{Origin: "a", Hostname: "dev", Seq: 1, TTLMs: ttl}, now)
+	r.Apply(Entry{Origin: "b", Hostname: "dev", Seq: 1, TTLMs: ttl}, now)
+	r.Expire(time.Now())
+	if got := r.Conflicts(); len(got) != 1 {
+		t.Fatalf("conflict between slow publishers forgotten: %v", got)
+	}
+}
+
+func TestRemoveKeepsOtherOrigins(t *testing.T) {
+	now := time.Now()
+	r := New(time.Minute)
+	r.Apply(Entry{Origin: "a", Hostname: "dev", Seq: 1}, now)
+	r.Remove("b", "dev")
+	if len(r.List()) != 1 {
+		t.Fatal("removed another origin's entry")
+	}
+	r.Remove("a", "dev")
+	r.Remove("a", "missing")
+	if len(r.List()) != 0 {
+		t.Fatal("entry not removed")
 	}
 }
