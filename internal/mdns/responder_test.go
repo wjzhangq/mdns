@@ -4,6 +4,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/wjzhangq/mdns/internal/netutil"
 )
 
 func testIface(t *testing.T) *net.Interface {
@@ -86,7 +88,7 @@ func TestSendQuestionsTriggersMulticastAnswer(t *testing.T) {
 	defer r.Close()
 
 	gaddr := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: port}
-	listener, err := net.ListenMulticastUDP("udp4", ifi, gaddr)
+	listener, err := netutil.ListenGroup(ifi, gaddr)
 	if err != nil {
 		t.Fatal(err)
 	}
