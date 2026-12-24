@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -72,6 +73,39 @@ func (c Config) Ports() []uint16 {
 	return out
 }
 
+// ErrHelp is returned when the arguments ask for help.
+var ErrHelp = errors.New("help requested")
+
+// Usage describes every argument ParseArgs accepts.
+const Usage = `usage:
+  mdnsd serve [flags]      publish this host and take part in the registry
+  mdnsd consume [flags]    only listen, and keep the system mDNS cache warm
+  mdnsd service <install|uninstall|status|restart|logs>
+  mdnsd --version
+
+serve only:
+  --host NAME              hostname to publish (default: this machine's name)
+  --service PORT[:TYPE,..] TCP service to publish, repeatable
+  --name TEXT              display name
+  --domain NAME            domain label shown by mdns-cli
+  --port-check DURATION    how often service ports are probed (default 15s)
+
+consume only:
+  --proxy-publish          publish hosts learned from --peer on this link
+
+both:
+  --iface NAME             interface, repeatable or comma separated (default: auto)
+  --ip ADDR                publish only this address, repeatable
+  --peer HOST[:PORT]       exchange registries with a serve node on another subnet, repeatable
+  --docker                 serve DNS to containers on docker0 (Linux)
+  --sync-interval DURATION announce interval (default 30s)
+  --state-dir DIR          where the node ID is stored
+  --log-file FILE          also write the log to this file
+  --group ADDR             multicast group (default 224.0.0.251)
+  --mdns-port PORT         mDNS port (default 5353)
+  --sync-port PORT         sync port (default 5354)
+`
+
 // ParseArgs parses `mdnsd <serve|consume> [flags]`.
 func ParseArgs(args []string) (Config, error) {
 	cfg := Config{
@@ -82,15 +116,17 @@ func ParseArgs(args []string) (Config, error) {
 		SyncPort:     DefaultSyncPort,
 	}
 	if len(args) == 0 {
-		return cfg, fmt.Errorf("usage: mdnsd <serve|consume> [flags]")
+		return cfg, fmt.Errorf("missing command (expected serve or consume; see mdnsd --help)")
 	}
 	switch args[0] {
+	case "help", "-h", "-help", "--help":
+		return cfg, ErrHelp
 	case "serve":
 		cfg.Mode = ModeService
 	case "consume":
 		cfg.Mode = ModeConsumer
 	default:
-		return cfg, fmt.Errorf("unknown command %q (expected serve or consume)", args[0])
+		return cfg, fmt.Errorf("unknown command %q (expected serve or consume; see mdnsd --help)", args[0])
 	}
 	rest := args[1:]
 
@@ -103,6 +139,9 @@ func ParseArgs(args []string) (Config, error) {
 			return cfg, fmt.Errorf("unexpected argument %q", a)
 		}
 		key := strings.TrimLeft(a, "-")
+		if key == "help" || key == "h" {
+			return cfg, ErrHelp
+		}
 		if key == "proxy-publish" {
 			if cfg.Mode != ModeConsumer {
 				return cfg, fmt.Errorf("--proxy-publish is only valid for consume")

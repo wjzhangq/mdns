@@ -22,6 +22,7 @@ import (
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/status"
+	"github.com/wjzhangq/mdns/internal/version"
 )
 
 type cliFlags struct {
@@ -53,10 +54,22 @@ func (m *multiFlag) Set(v string) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
+		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
+	switch cmd {
+	case "help", "-h", "-help", "--help":
+		fmt.Print(usage)
+		return
+	case "version", "-version", "--version":
+		fmt.Println("mdns-cli", version.String())
+		return
+	case "list", "query", "monitor", "doctor":
+	default:
+		fmt.Fprintf(os.Stderr, "mdns-cli: error: unknown command %q\n\n%s", cmd, usage)
+		os.Exit(2)
+	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	f := cliFlags{}
 	fs.StringVar(&f.group, "group", config.DefaultGroup, "multicast group")
@@ -93,9 +106,6 @@ func main() {
 		cmdMonitor(opt, f)
 	case "doctor":
 		cmdDoctor(opt, f)
-	default:
-		usage()
-		os.Exit(2)
 	}
 }
 
@@ -491,7 +501,11 @@ func directResult(r *client.RefreshResult) string {
 
 func cmdDoctor(opt client.Options, f cliFlags) {
 	fmt.Println("Interfaces:")
-	ifaces, reports, err := platform.Select(nil)
+	var only []string
+	if f.iface != "" {
+		only = []string{f.iface}
+	}
+	ifaces, reports, err := platform.Select(only)
 	if err != nil {
 		fmt.Printf("  error: %v\n", err)
 	}
@@ -537,12 +551,16 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 			fmt.Println(l)
 		}
 	}
+	for _, l := range resolveAll(entries, func(fqdn string) string {
+		sysIPs, sysErr := client.SystemResolve(fqdn)
+		cliIPs, cliErr := client.ClientResolve(opt, fqdn)
+		return fmt.Sprintf("  %-24s system=%-28s client=%s", fqdn, ipResult(sysIPs, sysErr), ipResult(cliIPs, cliErr))
+	}) {
+		fmt.Println(l)
+	}
 	var conflicted []string
 	for _, e := range entries {
 		fqdn := e.Hostname + ".local"
-		sysIPs, sysErr := client.SystemResolve(fqdn)
-		cliIPs, cliErr := client.ClientResolve(opt, fqdn)
-		fmt.Printf("  %-24s system=%-28s client=%s\n", fqdn, ipResult(sysIPs, sysErr), ipResult(cliIPs, cliErr))
 		if e.Conflict != nil {
 			conflicted = append(conflicted, fmt.Sprintf("%s (%s, %d claimant(s))", fqdn, e.Conflict.Reason, len(e.Conflict.Claims)))
 		}
@@ -553,6 +571,26 @@ func cmdDoctor(opt client.Options, f cliFlags) {
 			fmt.Printf("  %s\n", c)
 		}
 	}
+}
+
+// resolveAll runs check for every host at once, within limits, and returns the
+// results in the order of entries.
+func resolveAll(entries []registry.Entry, check func(fqdn string) string) []string {
+	const parallel = 16
+	out := make([]string, len(entries))
+	slots := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+	for i, e := range entries {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer wg.Done()
+			out[i] = check(e.Hostname + ".local")
+			<-slots
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
 func describeDaemon(info status.Info) string {
@@ -671,9 +709,16 @@ func dash(s string) string {
 	return s
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, "usage: mdns-cli <list|query|monitor|doctor> [flags] [target]")
-}
+const usage = `usage: mdns-cli <command> [flags]
+
+commands:
+  list               hosts and services on this network
+  query <host>       details of one host; also matches domain, name and OS hostname
+  monitor            live list that updates on changes
+  doctor             check interfaces, multicast, the local daemon and name resolution
+
+Run "mdns-cli <command> --help" for flags, "mdns-cli --version" for the version.
+`
 
 func fail(err error) {
 	fmt.Fprintf(os.Stderr, "mdns-cli: error: %v\n", err)

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
@@ -148,6 +149,14 @@ func TestParseErrors(t *testing.T) {
 	for _, c := range cases {
 		if _, err := ParseArgs(c); err == nil {
 			t.Errorf("expected error for %v", c)
+		}
+	}
+}
+
+func TestHelp(t *testing.T) {
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"help"}, {"serve", "--help"}, {"consume", "--iface", "eth0", "-h"}} {
+		if _, err := ParseArgs(args); !errors.Is(err, ErrHelp) {
+			t.Errorf("%v: err = %v", args, err)
 		}
 	}
 }

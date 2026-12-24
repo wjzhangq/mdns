@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,17 +17,21 @@ import (
 	"github.com/wjzhangq/mdns/internal/daemon"
 	"github.com/wjzhangq/mdns/internal/service"
 	"github.com/wjzhangq/mdns/internal/status"
+	"github.com/wjzhangq/mdns/internal/version"
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "service" {
-		runServiceCmd(os.Args[2:])
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "service":
+			runServiceCmd(os.Args[2:])
+			return
+		case "version", "-version", "--version":
+			fmt.Println("mdnsd", version.String())
+			return
+		}
 	}
-	cfg, err := config.ParseArgs(os.Args[1:])
-	if err != nil {
-		fatal(err)
-	}
+	cfg := parseArgs(os.Args[1:])
 	if err := openLog(cfg.LogFile); err != nil {
 		fatal(fmt.Errorf("open log file: %w", err))
 	}
@@ -37,9 +42,23 @@ func main() {
 		<-sig
 		close(stop)
 	}()
+	logf("version %s", version.String())
 	if err := daemon.Run(cfg, logf, stop); err != nil {
 		fatal(err)
 	}
+}
+
+// parseArgs parses daemon arguments, exiting on errors and requests for help.
+func parseArgs(args []string) config.Config {
+	cfg, err := config.ParseArgs(args)
+	if errors.Is(err, config.ErrHelp) {
+		fmt.Print(config.Usage)
+		os.Exit(0)
+	}
+	if err != nil {
+		fatal(err)
+	}
+	return cfg
 }
 
 const serviceUsage = `usage:
@@ -54,6 +73,8 @@ func runServiceCmd(args []string) {
 		fatal(fmt.Errorf("%s", serviceUsage))
 	}
 	switch args[0] {
+	case "help", "-h", "-help", "--help":
+		fmt.Println(serviceUsage)
 	case "install":
 		exe, err := os.Executable()
 		if err != nil {
@@ -63,9 +84,7 @@ func runServiceCmd(args []string) {
 		if len(rest) > 0 && rest[0] == "--" {
 			rest = rest[1:]
 		}
-		if _, err := config.ParseArgs(rest); err != nil {
-			fatal(err)
-		}
+		parseArgs(rest)
 		path, err := service.Install(exe, rest)
 		if err != nil {
 			fatal(err)
