@@ -28,9 +28,9 @@ type Entry struct {
 	DisplayName string    `json:"display_name,omitempty"`
 	Services    []Service `json:"services,omitempty"`
 	Seq         uint64    `json:"seq"`
-	StartedAt   time.Time `json:"started_at"` // daemon start; changes only on restart
-	UpdatedAt   time.Time `json:"updated_at"`
-	ExpiresAt   time.Time `json:"expires_at,omitempty"`
+	StartedAt   time.Time `json:"started_at,omitzero"` // daemon start; changes only on restart
+	UpdatedAt   time.Time `json:"updated_at,omitzero"`
+	ExpiresAt   time.Time `json:"expires_at,omitzero"`
 	// AgeMs is how long ago the serving registry last heard the origin itself
 	// announce this entry. Receivers expire relayed entries relative to it, so
 	// peers pulling snapshots from each other cannot keep a dead host alive.
@@ -91,8 +91,7 @@ type Registry struct {
 	mu         sync.Mutex
 	ttl        time.Duration
 	entries    map[string]Entry
-	losers     map[string]Entry // hostname -> entry of another origin that lost the merge
-	onLocal    func(Entry)
+	losers     map[string]Entry            // hostname -> entry of another origin that lost the merge
 	claims     map[string]map[string]Claim // hostname -> origin -> latest claim
 	seqJumps   map[string]time.Time        // hostname -> last suspicious seq jump
 	flagged    map[string]bool             // hostnames already reported to onConflict
@@ -110,57 +109,7 @@ func New(ttl time.Duration) *Registry {
 	}
 }
 
-// SetOnLocalChange registers a callback used to notify the sync layer.
-func (r *Registry) SetOnLocalChange(fn func(Entry)) {
-	r.mu.Lock()
-	r.onLocal = fn
-	r.mu.Unlock()
-}
-
-// SetLocal stores or replaces the local entry, bumping Seq and UpdatedAt.
-func (r *Registry) SetLocal(e Entry, now time.Time) Entry {
-	r.mu.Lock()
-	prev, ok := r.entries[e.Hostname]
-	if ok && prev.Origin == e.Origin {
-		e.Seq = prev.Seq + 1
-		if e.Domain == "" {
-			e.Domain = prev.Domain
-		}
-		if e.DisplayName == "" {
-			e.DisplayName = prev.DisplayName
-		}
-		if e.OSHostname == "" {
-			e.OSHostname = prev.OSHostname
-		}
-		if len(e.IPs) == 0 {
-			e.IPs = prev.IPs
-		}
-		if len(e.Services) == 0 {
-			e.Services = prev.Services
-		}
-	} else if e.Seq == 0 {
-		e.Seq = 1
-	}
-	if prev.Seq > e.Seq {
-		e.Seq = prev.Seq + 1
-	}
-	// Drop IPv6 after the empty-list inherit, so an update that carries only
-	// IPv6 is stored with an empty IP list instead of looking like "no change".
-	e.IPs = IPv4Only(e.IPs)
-	e.UpdatedAt = now
-	e.ExpiresAt = now.Add(e.TTL(r.ttl))
-	e.heardAt = now
-	r.entries[e.Hostname] = e.Clone()
-	r.recordClaimLocked(e, now)
-	cb := r.onLocal
-	r.mu.Unlock()
-	if cb != nil {
-		cb(e.Clone())
-	}
-	return e.Clone()
-}
-
-// Apply merges a remote entry. Later Seq wins; ties broken by Origin.
+// Apply merges a remote entry according to Supersedes.
 func (r *Registry) Apply(e Entry, now time.Time) bool {
 	if e.Hostname == "" || e.Origin == "" {
 		return false
@@ -185,12 +134,7 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	if sameOrigin && CompareRuns(e, cur) == 0 && e.Seq > cur.Seq+SeqJumpThreshold {
 		r.seqJumps[e.Hostname] = now
 	}
-	accepted := true
-	if sameOrigin {
-		accepted = SameOriginNewer(e, cur)
-	} else if ok {
-		accepted = !(e.Seq < cur.Seq || (e.Seq == cur.Seq && e.Origin < cur.Origin))
-	}
+	accepted := !ok || Supersedes(e, cur)
 	if accepted {
 		r.entries[e.Hostname] = e.Clone()
 	}
@@ -223,12 +167,17 @@ func CompareRuns(e, cur Entry) int {
 	return -1
 }
 
-// SameOriginNewer reports whether e supersedes cur, both from one origin.
-func SameOriginNewer(e, cur Entry) bool {
-	if c := CompareRuns(e, cur); c != 0 {
-		return c > 0
+// Supersedes reports whether e replaces cur, both for one hostname. Entries of
+// one origin compare by run, then seq; otherwise the higher seq wins and equal
+// seqs are decided by origin, so that every node picks the same winner.
+func Supersedes(e, cur Entry) bool {
+	if e.Origin == cur.Origin {
+		if c := CompareRuns(e, cur); c != 0 {
+			return c > 0
+		}
+		return e.Seq > cur.Seq
 	}
-	return e.Seq > cur.Seq
+	return e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin)
 }
 
 // Touch extends the TTL of the stored entry when e repeats it (same origin and

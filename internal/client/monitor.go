@@ -147,23 +147,13 @@ func (s *monitorState) apply(e registry.Entry, now time.Time) *MonitorEvent {
 		s.entries[e.Hostname] = &trackedEntry{entry: e, seenAt: now}
 		return &MonitorEvent{At: now, Kind: ChangeAdded, Entry: e.Clone()}
 	}
+	// A repeat still renews the entry and may carry another conflict marker.
+	repeat := cur.entry.Origin == e.Origin && registry.CompareRuns(e, cur.entry) == 0 && e.Seq == cur.entry.Seq
+	if !repeat && !registry.Supersedes(e, cur.entry) {
+		return nil
+	}
 	if cur.entry.Origin == e.Origin {
-		run := registry.CompareRuns(e, cur.entry)
-		if run < 0 || (run == 0 && e.Seq < cur.entry.Seq) {
-			return nil
-		}
 		e.InheritTTL(cur.entry)
-		if run == 0 && e.Seq == cur.entry.Seq {
-			cur.seenAt = now
-			cur.entry.TTLMs = e.TTLMs
-			if ContentEqual(cur.entry, e) {
-				return nil
-			}
-		}
-	} else {
-		if e.Seq < cur.entry.Seq || (e.Seq == cur.entry.Seq && e.Origin < cur.entry.Origin) {
-			return nil
-		}
 	}
 	old := cur.entry
 	cur.entry = e.Clone()

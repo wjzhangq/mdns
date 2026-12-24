@@ -158,7 +158,7 @@ func TestRequestAnsweredOncePerNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if err := tr.requestSnapshot("", conn); err != nil {
+	if err := tr.requestSnapshot("", conn, 0); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))

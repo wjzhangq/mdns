@@ -45,17 +45,9 @@ func TestExpireAndRemoveOrigin(t *testing.T) {
 	}
 }
 
-func TestSetLocalAndFind(t *testing.T) {
+func TestFind(t *testing.T) {
 	r := New(time.Minute)
-	now := time.Now()
-	e1 := r.SetLocal(Entry{Origin: "o1", Hostname: "dev-01", Domain: "dev-01.corp", DisplayName: "Build 01", OSHostname: "macbook"}, now)
-	if e1.Seq != 1 {
-		t.Fatalf("seq = %d", e1.Seq)
-	}
-	e2 := r.SetLocal(Entry{Origin: "o1", Hostname: "dev-01", Domain: "dev-01.corp"}, now.Add(time.Second))
-	if e2.Seq != 2 {
-		t.Fatalf("seq = %d", e2.Seq)
-	}
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Domain: "dev-01.corp", DisplayName: "Build 01", OSHostname: "macbook", Seq: 1}, time.Now())
 	for _, q := range []string{"dev-01", "dev-01.local", "DEV-01.CORP", "build 01", "macbook"} {
 		if len(r.Find(q)) != 1 {
 			t.Errorf("query %q should match", q)
@@ -183,7 +175,7 @@ func TestRestartedOriginReplacesStaleEntry(t *testing.T) {
 func TestLocalClaimStaysLiveWhileRefreshed(t *testing.T) {
 	r := New(time.Minute)
 	now := time.Now().Add(-90 * time.Second) // Find judges claims against the real clock
-	r.SetLocal(Entry{Origin: "self", Hostname: "dev"}, now)
+	r.Apply(Entry{Origin: "self", Hostname: "dev", Seq: 1}, now)
 	remote := Entry{Origin: "other", Hostname: "dev", Seq: 1}
 	r.Apply(remote, now)
 	for _, d := range []time.Duration{40 * time.Second, 80 * time.Second} {
@@ -225,21 +217,12 @@ func TestApplyIgnoresWireConflict(t *testing.T) {
 	}
 }
 
-func TestServicesCloneAndPreserve(t *testing.T) {
+func TestReturnedEntriesAreCopies(t *testing.T) {
 	r := New(time.Minute)
-	now := time.Now()
-	e := r.SetLocal(Entry{Origin: "o1", Hostname: "dev-01", Services: []Service{
-		{Port: 8080, Types: []string{"http", "openai-compatible"}, State: "open"},
-	}}, now)
-	e.Services[0].Types[0] = "mutated"
-	got := r.Find("dev-01")[0]
-	if got.Services[0].Types[0] != "http" && got.Services[0].Types[0] != "openai-compatible" {
-		t.Fatalf("entry was mutated through returned copy: %+v", got.Services)
-	}
-	// An update without services keeps the previous services.
-	e2 := r.SetLocal(Entry{Origin: "o1", Hostname: "dev-01"}, now.Add(time.Second))
-	if len(e2.Services) != 1 || e2.Services[0].Port != 8080 || len(e2.Services[0].Types) != 2 {
-		t.Fatalf("services not preserved: %+v", e2.Services)
+	r.Apply(Entry{Origin: "o1", Hostname: "dev-01", Seq: 1, Services: []Service{{Port: 8080, Types: []string{"http"}, State: "open"}}}, time.Now())
+	r.List()[0].Services[0].Types[0] = "mutated"
+	if got := r.List()[0].Services[0].Types[0]; got != "http" {
+		t.Fatalf("registry was changed through a returned entry: %q", got)
 	}
 }
 
