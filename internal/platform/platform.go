@@ -193,8 +193,9 @@ func narrowIPs(ifaces []Iface, want []net.IP) ([]Iface, error) {
 	return out, nil
 }
 
-// usableAddrs returns the routable unicast addresses of ni. skipVirtual applies
-// the interface-name blacklist used for automatic selection.
+// usableAddrs returns the routable IPv4 unicast addresses of ni, in 4-byte
+// form. skipVirtual applies the interface-name blacklist used for automatic
+// selection. An interface with no IPv4 yields "no routable unicast address".
 func usableAddrs(ni *net.Interface, skipVirtual bool) ([]net.IP, string) {
 	if ni.Flags&net.FlagUp == 0 {
 		return nil, "interface is down"
@@ -223,11 +224,12 @@ func usableAddrs(ni *net.Interface, skipVirtual bool) ([]net.IP, string) {
 		if !ok {
 			continue
 		}
-		ip := ipn.IP
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		ip4 := ipn.IP.To4()
+		if ip4 == nil {
 			continue
 		}
-		if ip.To4() == nil && ip.IsMulticast() {
+		ip := append(net.IP(nil), ip4...)
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
 			continue
 		}
 		ips = append(ips, ip)
