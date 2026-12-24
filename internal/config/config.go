@@ -185,7 +185,11 @@ func ParseArgs(args []string) (Config, error) {
 		if ip == nil {
 			return cfg, fmt.Errorf("invalid ip %q", s)
 		}
-		cfg.IPs = append(cfg.IPs, ip)
+		ip4 := ip.To4()
+		if ip4 == nil {
+			return cfg, fmt.Errorf("invalid ip %q: only IPv4 is supported", s)
+		}
+		cfg.IPs = append(cfg.IPs, append(net.IP(nil), ip4...))
 	}
 	if cfg.Mode == ModeService {
 		if !hostSet {

@@ -154,7 +154,7 @@ func (r *Responder) probe(gaddr *net.UDPAddr) string {
 
 func (r *Responder) hasConflict(gaddr *net.UDPAddr, candidate string) bool {
 	fqdn := cleanName(candidate) + ".local"
-	msg := &Message{Questions: []Question{{Name: fqdn, Type: TypeANY, Class: ClassIN}}}
+	msg := &Message{Questions: []Question{{Name: fqdn, Type: TypeA, Class: ClassIN}}}
 	pkt, _ := msg.Marshal()
 	own := map[string]bool{}
 	for _, ip := range r.cfg.IPs {
@@ -177,7 +177,7 @@ func (r *Responder) hasConflict(gaddr *net.UDPAddr, candidate string) bool {
 				continue
 			}
 			for _, rec := range m.Answers {
-				if rec.Name != fqdn {
+				if rec.Name != fqdn || rec.Type != TypeA {
 					continue
 				}
 				if ip := ParseIP(rec); ip != nil && !own[ip.String()] {
@@ -201,9 +201,6 @@ func (r *Responder) buildRecords(txt []string) []Record {
 	for _, ip := range r.cfg.IPs {
 		if d := aData(ip); d != nil {
 			recs = append(recs, Record{Name: fqdn, Type: TypeA, Class: ClassIN | classFlush, TTL: recordTTL, Data: d})
-		}
-		if d := aaaaData(ip); d != nil {
-			recs = append(recs, Record{Name: fqdn, Type: TypeAAAA, Class: ClassIN | classFlush, TTL: recordTTL, Data: d})
 		}
 	}
 	recs = append(recs,
@@ -337,7 +334,7 @@ func (r *Responder) match(qs []Question) []Record {
 	}
 	for _, target := range targets {
 		for _, rec := range r.records {
-			if rec.Name == target && (rec.Type == TypeA || rec.Type == TypeAAAA) {
+			if rec.Name == target && rec.Type == TypeA {
 				add(rec)
 			}
 		}

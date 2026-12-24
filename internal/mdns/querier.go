@@ -31,19 +31,19 @@ func Query(iface *net.Interface, group string, port int, name string, qtype uint
 	})
 }
 
-// QueryIPs performs a standard mDNS query for the A and AAAA records of fqdn.
+// QueryIPs performs a standard mDNS query for the A record of fqdn.
 // The query socket is bound to the mDNS port, so responders answer multicast
 // rather than unicast, making the answer visible to the system responder on
 // the same link.
 func QueryIPs(iface *net.Interface, group string, port int, fqdn string, timeout time.Duration) ([]net.IP, error) {
-	recs, err := Query(iface, group, port, fqdn, TypeANY, timeout)
+	recs, err := Query(iface, group, port, fqdn, TypeA, timeout)
 	if err != nil {
 		return nil, err
 	}
 	var ips []net.IP
 	seen := map[string]bool{}
 	for _, r := range recs {
-		if r.Type != TypeA && r.Type != TypeAAAA {
+		if r.Type != TypeA {
 			continue
 		}
 		ip := ParseIP(r)
@@ -59,10 +59,10 @@ func QueryIPs(iface *net.Interface, group string, port int, fqdn string, timeout
 // maxQuestionBytes keeps a batched query well inside a single Ethernet frame.
 const maxQuestionBytes = 1200
 
-// SendQuestions multicasts A/AAAA questions for names from the mDNS port
+// SendQuestions multicasts A questions for names from the mDNS port
 // without waiting for answers. Responders reply via multicast, so the system
 // mDNS responder on this host observes and caches the records. Names are
-// batched into as few packets as fit.
+// batched into as few packets as fit. Length is estimated as one question per name.
 func SendQuestions(iface *net.Interface, group string, port int, names []string) error {
 	if len(names) == 0 {
 		return nil
@@ -91,16 +91,14 @@ func SendQuestions(iface *net.Interface, group string, port int, names []string)
 	size := 12
 	for _, n := range names {
 		name := cleanName(n)
-		cost := 2 * (len(name) + 2 + 4)
+		cost := len(name) + 2 + 4
 		if len(batch) > 0 && size+cost > maxQuestionBytes {
 			if err := flush(batch); err != nil {
 				return err
 			}
 			batch, size = nil, 12
 		}
-		batch = append(batch,
-			Question{Name: name, Type: TypeA, Class: ClassIN},
-			Question{Name: name, Type: TypeAAAA, Class: ClassIN})
+		batch = append(batch, Question{Name: name, Type: TypeA, Class: ClassIN})
 		size += cost
 	}
 	return flush(batch)

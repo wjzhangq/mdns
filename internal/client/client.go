@@ -125,7 +125,7 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 		byHost[i.host] = i
 	}
 	for _, r := range recs {
-		if r.Type != mdns.TypeA && r.Type != mdns.TypeAAAA {
+		if r.Type != mdns.TypeA {
 			continue
 		}
 		ip := mdns.ParseIP(r)
@@ -301,7 +301,7 @@ type RefreshResult struct {
 }
 
 // RefreshSystemResolve sends a standard mDNS query for fqdn so responders
-// multicast their current A/AAAA records (with cache-flush), allowing the
+// multicast their current A records (with cache-flush), allowing the
 // system mDNS responder to observe and update its cache. It then triggers a
 // system lookup so the OS resolver has a chance to populate its cache too.
 // It never flushes global caches or publishes records on behalf of a host.
