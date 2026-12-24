@@ -179,7 +179,7 @@ services:
 - 不要再配置第二个 DNS 服务器：有些镜像会同时查询所有服务器，`.local` 会随机解析失败。
 - 如果公司内网把 `.local` 用作普通域名（例如 AD 域），使用此 DNS 的容器将无法解析这些名字。
 - 只支持 Linux 上的 Docker Engine。Docker Desktop、rootless、`--internal` 网络、macvlan / ipvlan 不支持；`--network host` 的容器直接使用宿主机的解析，不需要此功能。
-- 监听 53 端口需要 root 或 `CAP_NET_BIND_SERVICE`。`docker0` 地址的 53 端口已被其他程序（如 dnsmasq）占用时无法启动，日志会给出原因。
+- 监听 53 端口需要 root 或 `CAP_NET_BIND_SERVICE`。`docker0` 地址的 53 端口已被其他程序（如 dnsmasq）占用时容器 DNS 不生效，日志会给出原因；`mdnsd` 的其他功能照常运行，并会持续重试监听。
 
 排查：`mdns-cli doctor` 的 `Docker DNS` 行会显示监听状态和 `daemon.json` 的问题。手动测试要在容器里进行，在宿主机上直接查询 `172.17.0.1` 会被拒绝。启用了 ufw 时需放行容器网段，例如：
 
