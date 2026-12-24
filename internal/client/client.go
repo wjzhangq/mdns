@@ -59,9 +59,8 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 		return nil, err
 	}
 	type inst struct {
-		entry  registry.Entry
-		host   string
-		hasSvc bool
+		entry registry.Entry
+		host  string
 	}
 	byInst := map[string]*inst{}
 	for _, r := range recs {
@@ -88,7 +87,12 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 		if i == nil {
 			continue
 		}
-		for _, kv := range mdns.ParseTXT(r) {
+		txt := mdns.ParseTXT(r)
+		i.entry.Services = parseServicesCompact(mdns.JoinTXT("svc", txt))
+		if len(i.entry.Services) == 0 {
+			i.entry.Services = parsePortsCompact(mdns.JoinTXT("ports", txt))
+		}
+		for _, kv := range txt {
 			k, v, _ := strings.Cut(kv, "=")
 			switch k {
 			case "id":
@@ -99,15 +103,6 @@ func BrowseEntries(opt Options) ([]registry.Entry, error) {
 				i.entry.DisplayName = v
 			case "domain":
 				i.entry.Domain = v
-			case "ports":
-				if !i.hasSvc {
-					i.entry.Services = parsePortsCompact(v)
-				}
-			case "svc":
-				if services := parseServicesCompact(v); len(services) > 0 {
-					i.entry.Services = services
-					i.hasSvc = true
-				}
 			case "ver":
 				if n, err := strconv.ParseUint(v, 10, 64); err == nil {
 					i.entry.Seq = n
@@ -165,6 +160,7 @@ func parsePortsCompact(s string) []registry.Service {
 }
 
 // parseServicesCompact parses TXT form "8080:openai-compatible+http:o,5173:video:c".
+// A port with many types appears more than once.
 func parseServicesCompact(s string) []registry.Service {
 	var out []registry.Service
 	for _, item := range strings.Split(s, ",") {
@@ -185,6 +181,10 @@ func parseServicesCompact(s string) []registry.Service {
 			if t != "" {
 				types = append(types, t)
 			}
+		}
+		if last := len(out) - 1; last >= 0 && out[last].Port == uint16(n) {
+			out[last].Types = append(out[last].Types, types...)
+			continue
 		}
 		out = append(out, registry.Service{Port: uint16(n), Types: types, State: state})
 	}

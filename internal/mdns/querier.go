@@ -8,8 +8,12 @@ import (
 	"github.com/wjzhangq/mdns/internal/netutil"
 )
 
-// Query sends a single mDNS question on iface and collects matching answers
-// until timeout elapses.
+// answerGrace is how long Query keeps listening after the first answer, for
+// other responders that answer the same name.
+const answerGrace = 100 * time.Millisecond
+
+// Query sends a single mDNS question on iface and returns the matching answers
+// shortly after the first one, or nothing once timeout elapses.
 func Query(iface *net.Interface, group string, port int, name string, qtype uint16, timeout time.Duration) ([]Record, error) {
 	gaddr := &net.UDPAddr{IP: net.ParseIP(group), Port: port}
 	conn, send, err := openSocket(iface, port, gaddr)
@@ -26,7 +30,7 @@ func Query(iface *net.Interface, group string, port int, name string, qtype uint
 	if _, err := send.WriteToUDP(pkt, gaddr); err != nil {
 		return nil, fmt.Errorf("send query: %w", err)
 	}
-	return collect(conn, timeout, func(r Record) bool {
+	return collect(conn, timeout, answerGrace, func(r Record) bool {
 		return r.Name == cleanName(name) && (qtype == TypeANY || r.Type == qtype)
 	})
 }
@@ -105,7 +109,7 @@ func SendQuestions(iface *net.Interface, group string, port int, names []string)
 }
 
 // Browse queries the registration service and returns all records gathered
-// within timeout (PTR, SRV, TXT, A, AAAA).
+// within timeout (PTR, SRV, TXT, A).
 func Browse(iface *net.Interface, group string, port int, timeout time.Duration) ([]Record, error) {
 	gaddr := &net.UDPAddr{IP: net.ParseIP(group), Port: port}
 	conn, send, err := openSocket(iface, port, gaddr)
@@ -122,7 +126,7 @@ func Browse(iface *net.Interface, group string, port int, timeout time.Duration)
 	if _, err := send.WriteToUDP(pkt, gaddr); err != nil {
 		return nil, fmt.Errorf("send browse: %w", err)
 	}
-	return collect(conn, timeout, func(Record) bool { return true })
+	return collect(conn, timeout, timeout, func(Record) bool { return true })
 }
 
 func openSocket(iface *net.Interface, port int, gaddr *net.UDPAddr) (*net.UDPConn, *net.UDPConn, error) {
@@ -143,7 +147,7 @@ func openSocket(iface *net.Interface, port int, gaddr *net.UDPAddr) (*net.UDPCon
 	return recv, send, nil
 }
 
-func collect(conn *net.UDPConn, timeout time.Duration, match func(Record) bool) ([]Record, error) {
+func collect(conn *net.UDPConn, timeout, grace time.Duration, match func(Record) bool) ([]Record, error) {
 	deadline := time.Now().Add(timeout)
 	buf := make([]byte, 9000)
 	var out []Record
@@ -171,6 +175,9 @@ func collect(conn *net.UDPConn, timeout time.Duration, match func(Record) bool) 
 			}
 			seen[key] = true
 			out = append(out, r)
+			if t := time.Now().Add(grace); len(out) == 1 && t.Before(deadline) {
+				deadline = t
+			}
 		}
 	}
 }

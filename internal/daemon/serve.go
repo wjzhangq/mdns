@@ -183,7 +183,7 @@ func (s *serviceRuntime) portMonitor(stop <-chan struct{}) {
 				return true
 			})
 			if changed {
-				s.logf("port state changed: %s", compactServices(updated.Services))
+				s.logf("port state changed: %s", strings.Join(serviceItems(updated.Services), ","))
 			}
 		}
 	}

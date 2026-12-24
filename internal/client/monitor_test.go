@@ -8,6 +8,7 @@ import (
 
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/sync"
+	"github.com/wjzhangq/mdns/internal/testnet"
 )
 
 func TestContentEqualIgnoresExpiryAndIPOrder(t *testing.T) {
@@ -144,31 +145,8 @@ func TestMonitorStateExpiresAndOriginTie(t *testing.T) {
 	}
 }
 
-func testIface(t *testing.T) *net.Interface {
-	t.Helper()
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, ni := range ifaces {
-		if ni.Flags&net.FlagUp == 0 || ni.Flags&net.FlagLoopback != 0 || ni.Flags&net.FlagMulticast == 0 {
-			continue
-		}
-		addrs, _ := ni.Addrs()
-		for _, a := range addrs {
-			ipn, ok := a.(*net.IPNet)
-			if ok && ipn.IP.To4() != nil && !ipn.IP.IsLoopback() && !ipn.IP.IsLinkLocalUnicast() {
-				ni := ni
-				return &ni
-			}
-		}
-	}
-	t.Skip("no multicast interface available")
-	return nil
-}
-
 func TestWatchReportsEvents(t *testing.T) {
-	ifi := testIface(t)
+	ifi := testnet.Iface(t)
 	const port = 15458
 	group := "224.0.0.251"
 

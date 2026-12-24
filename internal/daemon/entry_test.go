@@ -1,13 +1,18 @@
 package daemon
 
 import (
+	"fmt"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/wjzhangq/mdns/internal/client"
 	"github.com/wjzhangq/mdns/internal/config"
+	"github.com/wjzhangq/mdns/internal/mdns"
 	"github.com/wjzhangq/mdns/internal/registry"
+	"github.com/wjzhangq/mdns/internal/testnet"
 )
 
 func TestBuildTXTServices(t *testing.T) {
@@ -30,10 +35,40 @@ func TestBuildTXTServices(t *testing.T) {
 	}
 }
 
+// Without a sync channel, clients learn services from TXT alone.
+func TestManyServicesSurviveTXT(t *testing.T) {
+	ifi := testnet.Iface(t)
+	e := registry.Entry{Origin: "o1", Hostname: "txt-test", IPs: []net.IP{net.ParseIP("192.0.2.59")}}
+	for i := 0; i < 40; i++ {
+		e.Services = append(e.Services, registry.Service{Port: uint16(8000 + i), Types: []string{"openai-compatible"}, State: "open"})
+	}
+	many := registry.Service{Port: 9000, State: "closed"}
+	for i := 0; i < 15; i++ {
+		many.Types = append(many.Types, fmt.Sprintf("%032d", i))
+	}
+	e.Services = append(e.Services, many)
+
+	const port = 15466
+	r := mdns.NewResponder(mdns.ResponderConfig{
+		Iface: ifi, Group: "224.0.0.251", Port: port, Hostname: e.Hostname, IPs: e.IPs, TXT: buildTXT(e), SyncPort: 5354,
+	})
+	if err := r.StartAs(e.Hostname); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, err := client.BrowseEntries(client.Options{Iface: ifi, Group: "224.0.0.251", MdnsPort: port, Timeout: 500 * time.Millisecond})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("browse = %+v, %v", got, err)
+	}
+	if !reflect.DeepEqual(got[0].Services, e.Services) {
+		t.Fatalf("services = %+v", got[0].Services)
+	}
+}
+
 func TestCompactServicesUntyped(t *testing.T) {
-	got := compactServices([]registry.Service{{Port: 22, State: "open"}, {Port: 80, State: "closed"}})
-	if got != "22::o,80::c" {
-		t.Fatalf("compactServices = %q", got)
+	got := serviceItems([]registry.Service{{Port: 22, State: "open"}, {Port: 80, State: "closed"}})
+	if strings.Join(got, ",") != "22::o,80::c" {
+		t.Fatalf("serviceItems = %q", got)
 	}
 }
 

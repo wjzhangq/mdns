@@ -14,6 +14,7 @@ const (
 	TypeTXT  uint16 = 16
 	TypeAAAA uint16 = 28
 	TypeSRV  uint16 = 33
+	TypeNSEC uint16 = 47
 	TypeANY  uint16 = 255
 
 	ClassIN    uint16 = 1
@@ -202,14 +203,10 @@ func aData(ip net.IP) []byte {
 	return nil
 }
 
-func aaaaData(ip net.IP) []byte {
-	if ip.To4() != nil {
-		return nil
-	}
-	if v6 := ip.To16(); v6 != nil {
-		return append([]byte(nil), v6...)
-	}
-	return nil
+// nsecOnlyA states that name has A records and no other type.
+func nsecOnlyA(name string) []byte {
+	b, _ := encodeName(name)
+	return append(b, 0, 1, 0x80>>TypeA) // window 0, one byte of type bits
 }
 
 func ptrData(name string) []byte {
@@ -224,11 +221,13 @@ func srvData(port uint16, target string) []byte {
 	return append(b, t...)
 }
 
+const maxTXTString = 255
+
 func txtData(vals []string) []byte {
 	var out []byte
 	for _, v := range vals {
-		if len(v) > 255 {
-			v = v[:255]
+		if len(v) > maxTXTString {
+			v = strings.ToValidUTF8(v[:maxTXTString], "")
 		}
 		out = append(out, byte(len(v)))
 		out = append(out, v...)
@@ -237,6 +236,42 @@ func txtData(vals []string) []byte {
 		out = append(out, 0)
 	}
 	return out
+}
+
+// SplitTXT joins items with commas under key and continues in key2, key3, ...
+// when a string is full. Readers that know only key still get the first part.
+func SplitTXT(key string, items []string) []string {
+	var out []string
+	cur := key + "="
+	for _, item := range items {
+		sep := ","
+		if strings.HasSuffix(cur, "=") {
+			sep = ""
+		}
+		if sep != "" && len(cur)+len(sep)+len(item) > maxTXTString {
+			out = append(out, cur)
+			cur, sep = fmt.Sprintf("%s%d=", key, len(out)+1), ""
+		}
+		cur += sep + item
+	}
+	return append(out, cur)
+}
+
+// JoinTXT reverses SplitTXT for the given TXT strings.
+func JoinTXT(key string, txt []string) string {
+	vals := map[string]string{}
+	for _, kv := range txt {
+		k, v, _ := strings.Cut(kv, "=")
+		vals[k] = v
+	}
+	joined := vals[key]
+	for n := 2; ; n++ {
+		v, ok := vals[fmt.Sprintf("%s%d", key, n)]
+		if !ok {
+			return joined
+		}
+		joined += "," + v
+	}
 }
 
 // ParseSRV extracts port and target from an SRV record.

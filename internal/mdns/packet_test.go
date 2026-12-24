@@ -1,8 +1,11 @@
 package mdns
 
 import (
+	"fmt"
 	"net"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestMessageRoundTrip(t *testing.T) {
@@ -13,7 +16,7 @@ func TestMessageRoundTrip(t *testing.T) {
 			{Name: ServiceType, Type: TypePTR, Class: ClassIN, TTL: 120, Data: ptrData("dev-01." + ServiceType)},
 			{Name: "dev-01." + ServiceType, Type: TypeSRV, Class: ClassIN | classFlush, TTL: 120, Data: srvData(5354, "dev-01.local")},
 			{Name: "dev-01." + ServiceType, Type: TypeTXT, Class: ClassIN | classFlush, TTL: 120, Data: txtData([]string{"id=abc", "os=mac"})},
-			{Name: "dev-01.local", Type: TypeAAAA, Class: ClassIN | classFlush, TTL: 120, Data: aaaaData(net.ParseIP("fe80::1"))},
+			{Name: "dev-01.local", Type: TypeNSEC, Class: ClassIN | classFlush, TTL: 120, Data: nsecOnlyA("dev-01.local")},
 		},
 	}
 	b, err := msg.Marshal()
@@ -49,5 +52,32 @@ func TestNameCompressionDecode(t *testing.T) {
 	}
 	if len(m.Answers) != 1 || m.Answers[0].Name != "a.local" {
 		t.Fatalf("bad answer: %+v", m.Answers)
+	}
+}
+
+func TestSplitTXT(t *testing.T) {
+	var items []string
+	for i := 0; i < 60; i++ {
+		items = append(items, fmt.Sprintf("%d:openai-compatible:o", 8000+i))
+	}
+	txt := SplitTXT("svc", items)
+	if len(txt) < 2 || !strings.HasPrefix(txt[0], "svc=8000:") || !strings.HasPrefix(txt[1], "svc2=80") {
+		t.Fatalf("txt = %q", txt)
+	}
+	for _, s := range txt {
+		if len(s) > maxTXTString {
+			t.Fatalf("string of %d bytes", len(s))
+		}
+	}
+	decoded := ParseTXT(Record{Type: TypeTXT, Data: txtData(txt)})
+	if got := JoinTXT("svc", decoded); got != strings.Join(items, ",") {
+		t.Fatalf("joined = %q", got)
+	}
+}
+
+func TestLongTXTValueKeepsWholeRunes(t *testing.T) {
+	txt := ParseTXT(Record{Type: TypeTXT, Data: txtData([]string{"name=" + strings.Repeat("\u4e3b", 100)})})
+	if len(txt) != 1 || len(txt[0]) > maxTXTString || !utf8.ValidString(txt[0]) {
+		t.Fatalf("txt = %q", txt)
 	}
 }
