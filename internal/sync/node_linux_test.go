@@ -66,6 +66,15 @@ func TestNodeSyncsOnEveryInterface(t *testing.T) {
 		t.Fatalf("announced from %v, want only 198.51.100.1", got)
 	}
 
+	// The first address stays the same, but the interface is on a new network.
+	testnet.IP(t, "addr", "add", "203.0.113.1/24", "dev", "tb")
+	if err := n.SetInterfaces([]net.Interface{b}); err != nil {
+		t.Fatal(err)
+	}
+	if n.links[keyOf(b)] == kept {
+		t.Fatal("the link was kept after its addresses changed")
+	}
+
 	// One interface that cannot be used must not take down the other.
 	gone := a
 	testnet.IP(t, "link", "del", "ta")

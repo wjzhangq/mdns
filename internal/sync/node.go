@@ -56,11 +56,18 @@ type Node struct {
 // have to be fetched again.
 type linkKey struct {
 	index int
-	addr  string
+	addrs string
 }
 
 func keyOf(iface net.Interface) linkKey {
-	return linkKey{iface.Index, netutil.InterfaceIPv4(&iface).String()}
+	key := linkKey{index: iface.Index}
+	addrs, _ := iface.Addrs()
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
+			key.addrs += ipn.String() + " "
+		}
+	}
+	return key
 }
 
 // NewNode starts the sync loop. It hears and sends nothing until SetInterfaces
