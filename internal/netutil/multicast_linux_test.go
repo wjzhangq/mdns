@@ -2,29 +2,20 @@ package netutil
 
 import (
 	"net"
-	"os"
-	"os/exec"
-	"syscall"
 	"testing"
 	"time"
-)
 
-const netnsEnv = "MDNS_TEST_IN_NETNS"
+	"github.com/wjzhangq/mdns/internal/testnet"
+)
 
 // TestMulticastSurvivesAddressChange replaces the address of an interface
 // after the send socket was set up. It re-runs itself in a private network
 // namespace, so it needs no root and never touches the host's addresses.
 func TestMulticastSurvivesAddressChange(t *testing.T) {
-	if os.Getenv(netnsEnv) == "" {
-		runInNetns(t)
+	if !testnet.InNamespace(t) {
 		return
 	}
-	ip := func(args ...string) {
-		t.Helper()
-		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
-			t.Fatalf("ip %v: %v: %s", args, err, out)
-		}
-	}
+	ip := func(args ...string) { testnet.IP(t, args...) }
 	ip("addr", "add", "192.0.2.1/24", "dev", "lo")
 	ip("link", "set", "lo", "up")
 	iface, err := net.InterfaceByName("lo")
@@ -64,27 +55,4 @@ func TestMulticastSurvivesAddressChange(t *testing.T) {
 	ip("addr", "del", "192.0.2.1/24", "dev", "lo")
 	ip("addr", "add", "198.51.100.1/24", "dev", "lo")
 	expectSource("198.51.100.1")
-}
-
-func runInNetns(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("ip"); err != nil {
-		t.Skip("ip command not available")
-	}
-	attr := &syscall.SysProcAttr{
-		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET,
-		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
-		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
-	}
-	probe := exec.Command("ip", "link", "set", "lo", "up")
-	probe.SysProcAttr = attr
-	if out, err := probe.CombinedOutput(); err != nil {
-		t.Skipf("network namespaces not available: %v: %s", err, out)
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
-	cmd.Env = append(os.Environ(), netnsEnv+"=1")
-	cmd.SysProcAttr = attr
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
 }

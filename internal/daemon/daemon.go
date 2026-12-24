@@ -9,6 +9,7 @@ import (
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/status"
+	peersync "github.com/wjzhangq/mdns/internal/sync"
 )
 
 // runner holds what both modes share.
@@ -18,27 +19,52 @@ type runner struct {
 	origin string
 	ttl    time.Duration
 	logf   func(format string, a ...any)
+
+	selectIfaces func() ([]platform.Iface, []platform.Report, error)
+	ifaceRetry   time.Duration
+	ifaceRescan  time.Duration
 }
 
 // Run serves or consumes according to cfg until stop is closed.
 func Run(cfg config.Config, logf func(format string, a ...any), stop <-chan struct{}) error {
-	ifaces, reports, err := platform.SelectWithIPs(cfg.Ifaces, cfg.IPs)
-	if err != nil {
-		return err
-	}
+	return newRunner(cfg, logf).run(stop)
+}
+
+func newRunner(cfg config.Config, logf func(format string, a ...any)) *runner {
 	ttl := max(3*cfg.SyncInterval, registry.MinTTL)
-	d := &runner{cfg: cfg, reg: registry.New(ttl), ttl: ttl, logf: logf}
-	d.origin, err = LoadOrigin(cfg.StateDir)
+	return &runner{
+		cfg: cfg, reg: registry.New(ttl), ttl: ttl, logf: logf,
+		selectIfaces: func() ([]platform.Iface, []platform.Report, error) {
+			return platform.SelectWithIPs(cfg.Ifaces, cfg.IPs)
+		},
+		ifaceRetry: defaultIfaceRetry, ifaceRescan: defaultIfaceRescan,
+	}
+}
+
+func (d *runner) run(stop <-chan struct{}) error {
+	var err error
+	d.origin, err = LoadOrigin(d.cfg.StateDir)
 	if err != nil {
-		logf("warning: %v; this node gets a new identity on every start, set --state-dir to a writable directory", err)
+		d.logf("warning: %v; this node gets a new identity on every start, set --state-dir to a writable directory", err)
 	}
 	d.reg.SetOnConflict(func(host string, c registry.Conflict) {
-		logf("warning: %s", describeConflict(host, c, d.origin))
+		d.logf("warning: %s", describeConflict(host, c, d.origin))
 	})
-	if cfg.Mode == config.ModeConsumer {
+	ifaces, reports, ok := d.waitIfaces(stop)
+	if !ok {
+		return nil
+	}
+	if d.cfg.Mode == config.ModeConsumer {
 		return d.consume(ifaces, stop)
 	}
 	return d.serve(ifaces, reports, stop)
+}
+
+func (d *runner) newNode(respond bool) *peersync.Node {
+	return peersync.NewNode(peersync.NodeConfig{
+		Origin: d.origin, Registry: d.reg, Group: d.cfg.Group, Port: d.cfg.SyncPort,
+		Respond: respond, Interval: d.cfg.SyncInterval, TTL: d.ttl,
+	})
 }
 
 // startDockerDNS serves DNS to containers when --docker is set, else returns nil.

@@ -33,7 +33,8 @@ type Config struct {
 	Origin   string // this proxy's origin, published as via=
 	Max      int
 	// LocalNets are subnets considered local; entries with any address in
-	// them are never proxied. Default: every non-loopback interface network.
+	// them are never proxied. Default: every non-loopback interface network,
+	// looked up again on each sync.
 	LocalNets []*net.IPNet
 	Logf      func(format string, a ...any)
 }
@@ -54,9 +55,6 @@ type Publisher struct {
 func New(cfg Config) *Publisher {
 	if cfg.Max <= 0 {
 		cfg.Max = DefaultMax
-	}
-	if cfg.LocalNets == nil {
-		cfg.LocalNets = interfaceNets()
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
@@ -83,9 +81,22 @@ func Candidates(entries []registry.Entry, localNets []*net.IPNet, max int) []reg
 	return out
 }
 
+// SetIfaces moves publishing to ifaces. Active records are withdrawn and
+// published again by the next Sync.
+func (p *Publisher) SetIfaces(ifaces []*net.Interface) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cfg.Ifaces = ifaces
+	p.withdrawAll()
+}
+
 // Sync reconciles the published set with the registry.
 func (p *Publisher) Sync() {
-	want := Candidates(p.cfg.Registry.List(), p.cfg.LocalNets, p.cfg.Max)
+	nets := p.cfg.LocalNets
+	if nets == nil {
+		nets = interfaceNets()
+	}
+	want := Candidates(p.cfg.Registry.List(), nets, p.cfg.Max)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	keep := map[string]bool{}
@@ -178,6 +189,10 @@ func (p *Publisher) Run(stop <-chan struct{}) {
 func (p *Publisher) closeAll() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.withdrawAll()
+}
+
+func (p *Publisher) withdrawAll() {
 	for host, cur := range p.active {
 		for _, r := range cur.responders {
 			r.Close()

@@ -90,6 +90,7 @@ Message `type` values:
 - `snapshot_request{origin, reply_addr}`: sent multicast by `mdns-cli` or a new
   node. A starting node retries after 1s, 2s and 4s until one responder has
   delivered every chunk, and sets `origin` so that it does not answer itself.
+  A node hears a request once per interface it uses and answers it once.
   Every service node replies unicast with its aggregated registry split into
   `snapshot{origin, entries, chunk, chunks}` packets bounded to ~1200 bytes.
   Consumer nodes never reply.
@@ -200,8 +201,15 @@ it.
    (name patterns in `internal/platform/platform.go` plus OS-specific patterns).
 2. Prefer the interface holding the default route; otherwise the first eligible.
 3. `--iface` overrides auto selection.
-4. A multicast self-check runs on startup; interface/IP changes are rescanned
-   every 30s and trigger re-publication.
+4. With no usable interface at startup, both modes log the reason once and retry
+   every 5s instead of exiting. A misspelled `--iface` therefore waits too.
+5. A multicast self-check runs on startup in service mode.
+6. Both modes rescan every 30s (`internal/daemon/ifaces.go`). The sync channel
+   uses every selected interface: a new, re-plugged or re-addressed one gets new
+   sockets and a fresh snapshot request, unchanged ones are left alone. Service
+   mode re-publishes; consumer mode moves proxied records and queries all known
+   hosts again. While a rescan fails nothing changes, and the first success
+   after it reopens all sockets.
 
 ## Per-OS code
 

@@ -117,6 +117,17 @@ func (r *Refresher) Due(entries []registry.Entry, now time.Time) (changed, renew
 	return changed, renew
 }
 
+// RenewAll makes every known host due for renewal, for use after the network
+// changed.
+func (r *Refresher) RenewAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for h, st := range r.known {
+		st.last = time.Time{}
+		r.known[h] = st
+	}
+}
+
 // Tick refreshes due hosts once and returns the hostnames it refreshed.
 func (r *Refresher) Tick(now time.Time) []string {
 	entries := r.cfg.Registry.List()

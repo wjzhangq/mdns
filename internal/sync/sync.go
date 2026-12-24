@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/netutil"
@@ -60,6 +61,9 @@ type Transport struct {
 	conn  *net.UDPConn
 	send  *net.UDPConn
 	group *net.UDPAddr
+
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 // NewTransport opens the transport of a service node, which also receives
@@ -88,7 +92,7 @@ func newTransport(iface *net.Interface, gaddr *net.UDPAddr, conn *net.UDPConn, e
 		conn.Close()
 		return nil, err
 	}
-	return &Transport{iface: iface, conn: conn, send: send, group: gaddr}, nil
+	return &Transport{iface: iface, conn: conn, send: send, group: gaddr, closed: make(chan struct{})}, nil
 }
 
 // newSender opens a socket whose multicasts leave through iface.
@@ -113,18 +117,15 @@ func (t *Transport) SendMulticast(m Message) error {
 	return err
 }
 
-func (t *Transport) Group() *net.UDPAddr { return t.group }
-
 func (t *Transport) Conn() *net.UDPConn { return t.conn }
 
+// Close may be called more than once.
 func (t *Transport) Close() {
-	t.conn.Close()
-	t.send.Close()
-}
-
-// SendUnicast sends one message to addr using a temporary socket.
-func SendUnicast(addr string, m Message) error {
-	return sendUnicastBatch(addr, []Message{m})
+	t.closeOnce.Do(func() {
+		close(t.closed)
+		t.conn.Close()
+		t.send.Close()
+	})
 }
 
 // sendUnicastBatch sends all messages to addr over a single socket.

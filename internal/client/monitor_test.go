@@ -172,12 +172,13 @@ func TestWatchReportsEvents(t *testing.T) {
 	const port = 15458
 	group := "224.0.0.251"
 
-	reg := registry.New(30 * time.Second)
-	tr, err := sync.NewTransport(ifi, group, port)
-	if err != nil {
+	node := sync.NewNode(sync.NodeConfig{
+		Origin: "watch-origin", Registry: registry.New(30 * time.Second), Group: group, Port: port,
+		Respond: true, Interval: time.Second, TTL: 30 * time.Second,
+	})
+	if err := node.SetInterfaces([]net.Interface{*ifi}); err != nil {
 		t.Fatal(err)
 	}
-	node := sync.NewNode("watch-origin", reg, tr, true, time.Second, 30*time.Second)
 	defer node.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())

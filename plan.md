@@ -273,3 +273,8 @@ docs/design.md               协议与记录格式说明
 - [x] M5-5 跨网段：`--peer` 单播拉取/推送，`consume --proxy-publish` 代理发布，`doctor` 无节点提示，`age_ms` 防止互相转发续命
 - [x] M5-6 `started_at` / `changed_at`：`UPTIME` 列、重启识别、monitor 变化说明
 - [x] M5-7 同步修复：相同 `seq` 的 announce 续期 TTL；`bye` 在进行中的 announce 之后发送
+
+### M6 可靠性
+- [x] M6-1 节点标识持久化（`--state-dir`）、启动快照、`ttl_ms`、改名清理旧记录、同机多进程共用同步端口
+- [x] M6-2 服务安装：systemd `StateDirectory`、Windows 计划任务无时限且自动拉起
+- [x] M6-3 同步通道使用所有选中网卡并跟随变化，两种模式共用网卡监控，启动时等待网卡

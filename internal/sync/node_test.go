@@ -13,15 +13,10 @@ const testGroup = "224.0.0.251"
 
 func startNode(t *testing.T, origin string, port int, respond bool, interval time.Duration) *Node {
 	t.Helper()
-	open := NewPassiveTransport
-	if respond {
-		open = NewTransport
-	}
-	tr, err := open(testIface(t), testGroup, port)
-	if err != nil {
+	n := NewNode(NodeConfig{Origin: origin, Registry: registry.New(3 * interval), Group: testGroup, Port: port, Respond: respond, Interval: interval, TTL: 3 * interval})
+	if err := n.SetInterfaces([]net.Interface{*testIface(t)}); err != nil {
 		t.Fatal(err)
 	}
-	n := NewNode(origin, registry.New(3*interval), tr, respond, interval, 3*interval)
 	t.Cleanup(n.Close)
 	return n
 }

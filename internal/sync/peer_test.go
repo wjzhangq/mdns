@@ -37,26 +37,14 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // Two nodes on different sync ports never hear each other's multicast, which
 // stands in for two subnets; --peer must still connect them.
 func TestPeersBridgeSeparateLinks(t *testing.T) {
-	ifi := testIface(t)
 	const portA, portB = 15463, 15464
-	regA := registry.New(30 * time.Second)
-	regB := registry.New(30 * time.Second)
-	trA, err := NewTransport(ifi, "224.0.0.251", portA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	trB, err := NewTransport(ifi, "224.0.0.251", portB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeA := NewNode("origin-a", regA, trA, true, time.Second, 30*time.Second)
-	defer nodeA.Close()
-	nodeB := NewNode("origin-b", regB, trB, true, time.Second, 30*time.Second)
-	defer nodeB.Close()
+	nodeA := startNode(t, "origin-a", portA, true, time.Second)
+	nodeB := startNode(t, "origin-b", portB, true, time.Second)
+	regA, regB := nodeA.Reg, nodeB.Reg
 
 	now := time.Now()
 	nodeB.SetLocal(registry.Entry{Hostname: "far-b", IPs: []net.IP{net.ParseIP("192.0.2.2")}}, now)
-	if err := nodeA.StartPeers([]string{"127.0.0.1:15464"}, portA); err != nil {
+	if err := nodeA.StartPeers([]string{"127.0.0.1:15464"}); err != nil {
 		t.Fatal(err)
 	}
 	nodeA.SetLocal(registry.Entry{Hostname: "near-a", IPs: []net.IP{net.ParseIP("192.0.2.1")}}, now)

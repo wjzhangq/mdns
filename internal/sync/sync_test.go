@@ -34,23 +34,9 @@ func testIface(t *testing.T) *net.Interface {
 func TestSnapshotAcrossNodes(t *testing.T) {
 	ifi := testIface(t)
 	const port = 15454
-	regA := registry.New(30 * time.Second)
-	regB := registry.New(30 * time.Second)
-	trA, err := NewTransport(ifi, "224.0.0.251", port)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trA.Close()
-	trB, err := NewTransport(ifi, "224.0.0.251", port)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trB.Close()
-
-	nodeA := NewNode("origin-a", regA, trA, true, 2*time.Second, 30*time.Second)
-	defer nodeA.Close()
-	nodeB := NewNode("origin-b", regB, trB, true, 2*time.Second, 30*time.Second)
-	defer nodeB.Close()
+	nodeA := startNode(t, "origin-a", port, true, 2*time.Second)
+	nodeB := startNode(t, "origin-b", port, true, 2*time.Second)
+	regA, regB := nodeA.Reg, nodeB.Reg
 
 	now := time.Now()
 	nodeA.SetLocal(registry.Entry{Hostname: "dev-a", IPs: []net.IP{net.ParseIP("192.0.2.1")}}, now)
@@ -81,13 +67,8 @@ func TestSnapshotAcrossNodes(t *testing.T) {
 func TestConsumerDoesNotRespondAndByeRemoves(t *testing.T) {
 	ifi := testIface(t)
 	const port = 15455
-	reg := registry.New(30 * time.Second)
-	tr, err := NewTransport(ifi, "224.0.0.251", port)
-	if err != nil {
-		t.Fatal(err)
-	}
-	consumer := NewNode("consumer", reg, tr, false, 2*time.Second, 30*time.Second)
-	defer consumer.Close()
+	consumer := startNode(t, "consumer", port, false, 2*time.Second)
+	reg := consumer.Reg
 	entries, err := RequestSnapshot(ifi, "224.0.0.251", port, 500*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
@@ -97,12 +78,7 @@ func TestConsumerDoesNotRespondAndByeRemoves(t *testing.T) {
 	}
 
 	// Service node: snapshot visible, then removed by bye.
-	regS := registry.New(30 * time.Second)
-	trS, err := NewTransport(ifi, "224.0.0.251", port)
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc := NewNode("svc", regS, trS, true, 2*time.Second, 30*time.Second)
+	svc := startNode(t, "svc", port, true, 2*time.Second)
 	svc.SetLocal(registry.Entry{Hostname: "dev-svc"}, time.Now())
 	consumer.Reg.Apply(registry.Entry{Origin: "svc", Hostname: "dev-svc", Seq: 1}, time.Now())
 	if entries, _ := RequestSnapshot(ifi, "224.0.0.251", port, 500*time.Millisecond); len(entries) != 1 {
@@ -161,15 +137,9 @@ func TestValidReplyAddr(t *testing.T) {
 }
 
 func TestLocalEntrySurvivesTTLRefresh(t *testing.T) {
-	ifi := testIface(t)
 	const port = 15456
-	reg := registry.New(300 * time.Millisecond)
-	tr, err := NewTransport(ifi, "224.0.0.251", port)
-	if err != nil {
-		t.Fatal(err)
-	}
-	node := NewNode("origin-refresh", reg, tr, true, 100*time.Millisecond, 300*time.Millisecond)
-	defer node.Close()
+	node := startNode(t, "origin-refresh", port, true, 100*time.Millisecond)
+	reg := node.Reg
 	node.SetLocal(registry.Entry{Hostname: "dev-refresh"}, time.Now())
 	deadline := time.Now().Add(1200 * time.Millisecond)
 	for time.Now().Before(deadline) {

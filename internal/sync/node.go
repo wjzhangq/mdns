@@ -1,60 +1,85 @@
 package sync
 
 import (
+	"errors"
 	"net"
 	"sync"
 	"time"
 
+	"github.com/wjzhangq/mdns/internal/netutil"
 	"github.com/wjzhangq/mdns/internal/registry"
 )
 
-// Node runs the peer sync state machine for one daemon instance.
+// NodeConfig wires a Node.
+type NodeConfig struct {
+	Origin   string
+	Registry *registry.Registry
+	Group    string
+	Port     int
+	Respond  bool // service mode answers snapshot requests; consumer mode never does
+	Interval time.Duration
+	TTL      time.Duration
+}
+
+// Node runs the peer sync state machine for one daemon instance, on any number
+// of interfaces.
 type Node struct {
 	Origin   string
 	Reg      *registry.Registry
-	tr       *Transport
-	respond  bool // service mode responds to snapshot requests; consumer mode never does
+	group    string
+	port     int
+	respond  bool
 	interval time.Duration
 	ttl      time.Duration
 
 	mu     sync.Mutex
+	links  map[linkKey]*Transport
 	local  registry.Entry
 	seq    uint64
 	closed bool
 
-	announceCh chan struct{}
-	stop       chan struct{}
-	done       chan struct{}
-	once       sync.Once
-	senders    sync.WaitGroup // announce goroutines; drained before bye
+	lastReq   string // reply address of the last answered snapshot request
+	lastReqAt time.Time
+
+	stop    chan struct{}
+	done    chan struct{}
+	once    sync.Once
+	senders sync.WaitGroup // announce goroutines; drained before bye
+	readers sync.WaitGroup // goroutines receiving from any socket
 
 	peerConn *net.UDPConn
 	peers    []string
-	peerPort int
-	peerWG   sync.WaitGroup
 }
 
-// NewNode starts the sync loop. If respond is false the node is a consumer:
-// it listens and maintains its cache but never answers queries.
-func NewNode(origin string, reg *registry.Registry, tr *Transport, respond bool, interval, ttl time.Duration) *Node {
+// linkKey identifies a link. A re-plugged adapter gets a new index and its old
+// sockets are dead. A new address usually means another network, whose hosts
+// have to be fetched again.
+type linkKey struct {
+	index int
+	addr  string
+}
+
+func keyOf(iface net.Interface) linkKey {
+	return linkKey{iface.Index, netutil.InterfaceIPv4(&iface).String()}
+}
+
+// NewNode starts the sync loop. It hears and sends nothing until SetInterfaces
+// or StartPeers is called.
+func NewNode(cfg NodeConfig) *Node {
 	n := &Node{
-		Origin:     origin,
-		Reg:        reg,
-		tr:         tr,
-		respond:    respond,
-		interval:   interval,
-		ttl:        ttl,
-		announceCh: make(chan struct{}, 1),
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
+		Origin:   cfg.Origin,
+		Reg:      cfg.Registry,
+		group:    cfg.Group,
+		port:     cfg.Port,
+		respond:  cfg.Respond,
+		interval: cfg.Interval,
+		ttl:      cfg.TTL,
+		links:    map[linkKey]*Transport{},
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	go n.loop()
-	n.peerWG.Add(1)
-	go func() {
-		defer n.peerWG.Done()
-		n.bootstrap(tr)
-	}()
-	if respond {
+	if n.respond {
 		n.senders.Add(1)
 		go func() {
 			defer n.senders.Done()
@@ -62,6 +87,53 @@ func NewNode(origin string, reg *registry.Registry, tr *Transport, respond bool,
 		}()
 	}
 	return n
+}
+
+// SetInterfaces makes the node sync on exactly these interfaces. Interfaces it
+// already uses are left alone; each new one is asked for the hosts known there.
+// When some cannot be opened the others are still used, and calling it again
+// retries the failed ones.
+func (n *Node) SetInterfaces(ifaces []net.Interface) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return nil
+	}
+	keep := map[linkKey]bool{}
+	var errs []error
+	for i := range ifaces {
+		key := keyOf(ifaces[i])
+		keep[key] = true
+		if n.links[key] != nil {
+			continue
+		}
+		open := NewPassiveTransport
+		if n.respond {
+			open = NewTransport
+		}
+		tr, err := open(&ifaces[i], n.group, n.port)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		n.links[key] = tr
+		n.readers.Add(2)
+		go func() {
+			defer n.readers.Done()
+			n.readLoop(tr)
+		}()
+		go func() {
+			defer n.readers.Done()
+			n.bootstrap(tr)
+		}()
+	}
+	for key, tr := range n.links {
+		if !keep[key] {
+			tr.Close()
+			delete(n.links, key)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // SetLocal updates the node's own entry and announces it immediately.
@@ -104,17 +176,6 @@ func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
 	return e
 }
 
-// AnnounceNow triggers an immediate burst announcement of the local entry.
-func (n *Node) AnnounceNow() {
-	if !n.respond {
-		return
-	}
-	select {
-	case n.announceCh <- struct{}{}:
-	default:
-	}
-}
-
 // Close sends goodbye and stops the node.
 func (n *Node) Close() {
 	n.once.Do(func() {
@@ -133,28 +194,30 @@ func (n *Node) Close() {
 			}
 		}
 		n.mu.Lock()
-		pc := n.peerConn
-		n.mu.Unlock()
-		if pc != nil {
-			pc.Close()
+		if n.peerConn != nil {
+			n.peerConn.Close()
 		}
-		n.peerWG.Wait()
-		n.tr.Close()
+		for _, tr := range n.links {
+			tr.Close()
+		}
+		n.mu.Unlock()
+		n.readers.Wait()
 		<-n.done
 	})
 }
 
-// send multicasts m on the link and pushes it to configured peers.
+// send multicasts m on every link and pushes it to configured peers.
 func (n *Node) send(m Message) {
-	_ = n.tr.SendMulticast(m)
-	n.sendPeers(m)
-}
-
-// Peers returns the configured peers.
-func (n *Node) Peers() []string {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	return append([]string(nil), n.peers...)
+	links := make([]*Transport, 0, len(n.links))
+	for _, tr := range n.links {
+		links = append(links, tr)
+	}
+	n.mu.Unlock()
+	for _, tr := range links {
+		_ = tr.SendMulticast(m)
+	}
+	n.sendPeers(m)
 }
 
 func (n *Node) announceLoop() {
@@ -166,8 +229,6 @@ func (n *Node) announceLoop() {
 			return
 		case <-t.C:
 			n.refreshAndAnnounce()
-		case <-n.announceCh:
-			n.announceBurst()
 		}
 	}
 }
@@ -223,6 +284,7 @@ func (n *Node) bootstrap(tr *Transport) {
 	go func() {
 		select {
 		case <-n.stop:
+		case <-tr.closed:
 		case <-finished:
 		}
 		conn.Close()
@@ -248,6 +310,8 @@ func (n *Node) bootstrap(tr *Transport) {
 		select {
 		case <-n.stop:
 			return
+		case <-tr.closed:
+			return
 		default:
 		}
 		if complete {
@@ -261,7 +325,6 @@ func (n *Node) loop() {
 	// Entries carry their own TTL, which may be shorter than this node's.
 	expire := time.NewTicker(min(n.ttl/3, 5*time.Second))
 	defer expire.Stop()
-	go n.readLoop()
 	for {
 		select {
 		case <-n.stop:
@@ -272,16 +335,15 @@ func (n *Node) loop() {
 	}
 }
 
-func (n *Node) readLoop() {
+func (n *Node) readLoop(tr *Transport) {
 	buf := make([]byte, 9000)
 	for {
-		nr, src, err := n.tr.Conn().ReadFromUDP(buf)
+		nr, src, err := tr.Conn().ReadFromUDP(buf)
 		if err != nil {
 			select {
-			case <-n.stop:
+			case <-tr.closed:
 				return
-			default:
-				time.Sleep(100 * time.Millisecond)
+			case <-time.After(100 * time.Millisecond):
 				continue
 			}
 		}
@@ -289,11 +351,7 @@ func (n *Node) readLoop() {
 		if err != nil {
 			continue
 		}
-		var srcIP net.IP
-		if src != nil {
-			srcIP = src.IP
-		}
-		n.handle(m, srcIP)
+		n.handle(m, src.IP)
 	}
 }
 
@@ -331,7 +389,7 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 			n.Reg.RemoveOrigin(m.Origin)
 		}
 	case TypeSnapshotRequest:
-		if !n.respond || m.Origin == n.Origin || !validReplyAddr(m.ReplyAddr, srcIP) {
+		if !n.respond || m.Origin == n.Origin || !validReplyAddr(m.ReplyAddr, srcIP) || n.repeatedRequest(m.ReplyAddr, now) {
 			return
 		}
 		entries := n.Reg.List()
@@ -348,4 +406,17 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 		}
 		_ = sendUnicastBatch(m.ReplyAddr, msgs)
 	}
+}
+
+// repeatedRequest reports whether a request was just answered. Linux delivers
+// a multicast packet to every socket on the port whatever interface the socket
+// joined on, so a node with several links sees each request several times.
+func (n *Node) repeatedRequest(replyAddr string, now time.Time) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if replyAddr == n.lastReq && now.Sub(n.lastReqAt) < 100*time.Millisecond {
+		return true
+	}
+	n.lastReq, n.lastReqAt = replyAddr, now
+	return false
 }

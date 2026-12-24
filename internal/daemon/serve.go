@@ -19,7 +19,7 @@ import (
 
 func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop <-chan struct{}) error {
 	cfg, reg, logf := d.cfg, d.reg, d.logf
-	ips := collectIPs(cfg, ifaces)
+	ips := collectIPs(ifaces)
 	for _, r := range reports {
 		logf("interface %s: %s (%s)", r.Name, r.State, r.Reason)
 	}
@@ -47,13 +47,13 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 	}
 	entry.Hostname = actual
 
-	tr, err := peersync.NewTransport(&ifaces[0].Net, cfg.Group, cfg.SyncPort)
-	if err != nil {
-		closeResponders(responders)
-		return err
+	node := d.newNode(true)
+	err = node.SetInterfaces(netIfaces(ifaces))
+	if err == nil {
+		err = node.StartPeers(cfg.Peers)
 	}
-	node := peersync.NewNode(d.origin, reg, tr, true, cfg.SyncInterval, d.ttl)
-	if err := node.StartPeers(cfg.Peers, cfg.SyncPort); err != nil {
+	if err != nil {
+		node.Close()
 		closeResponders(responders)
 		return err
 	}
@@ -63,21 +63,17 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 	entry = node.SetLocal(entry, time.Now())
 
 	rt := &serviceRuntime{
-		cfg:        cfg,
-		logf:       logf,
+		runner:     d,
 		node:       node,
 		entry:      entry,
 		responders: responders,
-		ifaceIPs:   map[string][]net.IP{},
-	}
-	for _, ifc := range ifaces {
-		rt.ifaceIPs[ifc.Net.Name] = ifcIPs(cfg, ifc)
+		ifaceIPs:   ipsByLink(ifaces),
 	}
 	txt := buildTXT(entry)
 	for _, r := range responders {
 		r.Update(txt)
 	}
-	logf("service mode: %s.local (os=%s, services=%d) on %d interface(s)", entry.Hostname, entry.OSHostname, len(entry.Services), len(ifaces))
+	logf("service mode: %s.local (os=%s, services=%d) on %s", entry.Hostname, entry.OSHostname, len(entry.Services), ifaceNames(ifaces))
 	started := entry.StartedAt
 	dns := d.startDockerDNS()
 	if dns != nil {
@@ -91,17 +87,12 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		rt.portMonitor(stop)
 	}()
-	go func() {
-		defer wg.Done()
-		rt.ipMonitor(stop)
-	}()
-
-	<-stop
+	d.watchIfaces(stop, rt.reconcile)
 	wg.Wait()
 	node.Close()
 	rt.close()
@@ -111,13 +102,30 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 // serviceRuntime owns the mutable local entry and the responders, serializing
 // updates from the port and address monitors.
 type serviceRuntime struct {
-	cfg        config.Config
-	logf       func(format string, a ...any)
+	*runner
 	node       *peersync.Node
 	mu         sync.Mutex
 	entry      registry.Entry
-	responders map[string]*mdns.Responder
-	ifaceIPs   map[string][]net.IP
+	responders map[linkID]*mdns.Responder
+	ifaceIPs   map[linkID][]net.IP
+	linkErr    string
+}
+
+// linkID identifies an adapter. The index tells a re-plugged one apart from
+// the one the responder's sockets belong to.
+type linkID struct {
+	name  string
+	index int
+}
+
+func idOf(ifc platform.Iface) linkID { return linkID{ifc.Net.Name, ifc.Net.Index} }
+
+func ipsByLink(ifaces []platform.Iface) map[linkID][]net.IP {
+	out := map[linkID][]net.IP{}
+	for _, ifc := range ifaces {
+		out[idOf(ifc)] = ifc.IPs
+	}
+	return out
 }
 
 func (s *serviceRuntime) currentEntry() registry.Entry {
@@ -148,7 +156,7 @@ func (s *serviceRuntime) close() {
 	for _, r := range s.responders {
 		r.Close()
 	}
-	s.responders = map[string]*mdns.Responder{}
+	s.responders = map[linkID]*mdns.Responder{}
 }
 
 func (s *serviceRuntime) portMonitor(stop <-chan struct{}) {
@@ -179,57 +187,40 @@ func (s *serviceRuntime) portMonitor(stop <-chan struct{}) {
 	}
 }
 
-func (s *serviceRuntime) ipMonitor(stop <-chan struct{}) {
-	t := time.NewTicker(30 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-t.C:
-			now, _, err := platform.SelectWithIPs(s.cfg.Ifaces, s.cfg.IPs)
-			if err != nil {
-				s.logf("interface rescan failed: %v", err)
-				continue
-			}
-			s.reconcile(now)
-		}
-	}
-}
-
-func (s *serviceRuntime) reconcile(ifaces []platform.Iface) {
-	if len(ifaces) == 0 {
-		return
-	}
+func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	sameSet := len(ifaces) == len(s.responders)
+	// Move the sync channel first, so a changed entry is announced on the new
+	// links.
+	if reopen {
+		_ = s.node.SetInterfaces(nil)
+	}
+	s.linkErr = s.logLinkError(s.linkErr, s.node.SetInterfaces(netIfaces(ifaces)))
+
+	sameSet := !reopen && len(ifaces) == len(s.responders)
 	if sameSet {
 		for _, ifc := range ifaces {
-			if _, ok := s.responders[ifc.Net.Name]; !ok {
+			if _, ok := s.responders[idOf(ifc)]; !ok {
 				sameSet = false
 				break
 			}
 		}
 	}
-	newIPs := collectIPs(s.cfg, ifaces)
+	newIPs := collectIPs(ifaces)
 
 	if !sameSet {
 		for _, r := range s.responders {
 			r.Close()
 		}
-		s.responders = map[string]*mdns.Responder{}
-		s.ifaceIPs = map[string][]net.IP{}
+		s.responders = map[linkID]*mdns.Responder{}
 		responders, actual, err := startResponders(s.cfg, ifaces, buildTXT(s.entry))
 		if err != nil {
 			s.logf("interface change: rebuild responders failed: %v", err)
 			return
 		}
 		s.responders = responders
-		for _, ifc := range ifaces {
-			s.ifaceIPs[ifc.Net.Name] = ifcIPs(s.cfg, ifc)
-		}
+		s.ifaceIPs = ipsByLink(ifaces)
 		if actual != s.entry.Hostname {
 			s.logf("hostname changed on interface update: %q -> %q", s.entry.Hostname, actual)
 			s.entry.Hostname = actual
@@ -251,12 +242,11 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface) {
 	}
 	txt := buildTXT(s.entry)
 	for _, ifc := range ifaces {
-		name := ifc.Net.Name
-		ips := ifcIPs(s.cfg, ifc)
-		r := s.responders[name]
-		if !sameIPs(s.ifaceIPs[name], ips) {
-			s.ifaceIPs[name] = ips
-			r.UpdateIPs(ips, txt)
+		id := idOf(ifc)
+		r := s.responders[id]
+		if !sameIPs(s.ifaceIPs[id], ifc.IPs) {
+			s.ifaceIPs[id] = ifc.IPs
+			r.UpdateIPs(ifc.IPs, txt)
 		} else if entryIPsChanged {
 			r.Update(txt)
 		}
@@ -266,24 +256,24 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface) {
 	}
 }
 
-func startResponders(cfg config.Config, ifaces []platform.Iface, txt []string) (map[string]*mdns.Responder, string, error) {
+func startResponders(cfg config.Config, ifaces []platform.Iface, txt []string) (map[linkID]*mdns.Responder, string, error) {
 	if len(ifaces) == 0 {
 		return nil, "", fmt.Errorf("no interfaces selected")
 	}
-	out := map[string]*mdns.Responder{}
+	out := map[linkID]*mdns.Responder{}
 	first := newResponder(cfg, ifaces[0], cfg.Hostname, txt)
 	if err := first.Start(); err != nil {
 		return nil, "", err
 	}
 	actual := first.Hostname()
-	out[ifaces[0].Net.Name] = first
+	out[idOf(ifaces[0])] = first
 	for _, ifc := range ifaces[1:] {
 		r := newResponder(cfg, ifc, actual, txt)
 		if err := r.StartAs(actual); err != nil {
 			closeResponders(out)
 			return nil, "", err
 		}
-		out[ifc.Net.Name] = r
+		out[idOf(ifc)] = r
 	}
 	return out, actual, nil
 }
@@ -294,13 +284,13 @@ func newResponder(cfg config.Config, ifc platform.Iface, hostname string, txt []
 		Group:    cfg.Group,
 		Port:     cfg.MdnsPort,
 		Hostname: hostname,
-		IPs:      ifcIPs(cfg, ifc),
+		IPs:      ifc.IPs,
 		TXT:      txt,
 		SyncPort: cfg.SyncPort,
 	})
 }
 
-func closeResponders(responders map[string]*mdns.Responder) {
+func closeResponders(responders map[linkID]*mdns.Responder) {
 	for _, r := range responders {
 		r.Close()
 	}
@@ -314,7 +304,7 @@ func ifaceNames(ifaces []platform.Iface) string {
 	return strings.Join(names, ",")
 }
 
-func collectIPs(cfg config.Config, ifaces []platform.Iface) []net.IP {
+func collectIPs(ifaces []platform.Iface) []net.IP {
 	var out []net.IP
 	seen := map[string]bool{}
 	for _, ifc := range ifaces {
@@ -326,10 +316,6 @@ func collectIPs(cfg config.Config, ifaces []platform.Iface) []net.IP {
 		}
 	}
 	return out
-}
-
-func ifcIPs(cfg config.Config, ifc platform.Iface) []net.IP {
-	return ifc.IPs
 }
 
 func sameIPs(a, b []net.IP) bool {

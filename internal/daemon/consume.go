@@ -2,9 +2,9 @@ package daemon
 
 import (
 	"fmt"
-	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/mdns"
@@ -12,22 +12,18 @@ import (
 	"github.com/wjzhangq/mdns/internal/proxy"
 	"github.com/wjzhangq/mdns/internal/refresh"
 	"github.com/wjzhangq/mdns/internal/status"
-	peersync "github.com/wjzhangq/mdns/internal/sync"
 )
 
 func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 	cfg, reg, logf := d.cfg, d.reg, d.logf
 	started := time.Now()
-	var nodes []*peersync.Node
-	for _, ifc := range ifaces {
-		tr, err := peersync.NewPassiveTransport(&ifc.Net, cfg.Group, cfg.SyncPort)
-		if err != nil {
-			return err
-		}
-		nodes = append(nodes, peersync.NewNode(d.origin, reg, tr, false, cfg.SyncInterval, d.ttl))
+	node := d.newNode(false)
+	defer node.Close()
+	if err := node.SetInterfaces(netIfaces(ifaces)); err != nil {
+		return err
 	}
-	logf("consumer mode: listening on %d interface(s), not publishing", len(nodes))
-	if err := nodes[0].StartPeers(cfg.Peers, cfg.SyncPort); err != nil {
+	logf("consumer mode: listening on %s, not publishing", ifaceNames(ifaces))
+	if err := node.StartPeers(cfg.Peers); err != nil {
 		return err
 	}
 	if len(cfg.Peers) > 0 {
@@ -37,12 +33,8 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 	var proxyPub *proxy.Publisher
 	proxyDone := make(chan struct{})
 	if cfg.ProxyPublish {
-		netIfaces := make([]*net.Interface, len(ifaces))
-		for i := range ifaces {
-			netIfaces[i] = &ifaces[i].Net
-		}
 		proxyPub = proxy.New(proxy.Config{
-			Registry: reg, Ifaces: netIfaces, Group: cfg.Group,
+			Registry: reg, Ifaces: netIfacePtrs(ifaces), Group: cfg.Group,
 			MdnsPort: cfg.MdnsPort, SyncPort: cfg.SyncPort, Origin: d.origin, Logf: logf,
 		})
 		go func() {
@@ -63,11 +55,13 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 		return info
 	})
 
+	var current atomic.Pointer[[]platform.Iface]
+	current.Store(&ifaces)
 	refresher := refresh.New(refresh.Config{
 		Registry: reg,
 		Send: func(fqdns []string) error {
 			var firstErr error
-			for _, ifc := range ifaces {
+			for _, ifc := range *current.Load() {
 				if err := mdns.SendQuestions(&ifc.Net, cfg.Group, cfg.MdnsPort, fqdns); err != nil && firstErr == nil {
 					firstErr = fmt.Errorf("%s: %w", ifc.Net.Name, err)
 				}
@@ -82,7 +76,22 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 		refresher.Run(stop)
 	}()
 
-	<-stop
+	linkErr := ""
+	d.watchIfaces(stop, func(now []platform.Iface, reopen bool) {
+		if reopen {
+			_ = node.SetInterfaces(nil)
+		}
+		linkErr = d.logLinkError(linkErr, node.SetInterfaces(netIfaces(now)))
+		if !reopen && linksID(now) == linksID(*current.Load()) {
+			return
+		}
+		current.Store(&now)
+		if proxyPub != nil {
+			proxyPub.SetIfaces(netIfacePtrs(now))
+		}
+		refresher.RenewAll()
+		logf("interfaces changed: listening on %s", ifaceNames(now))
+	})
 	<-done
 	<-proxyDone
 	if st != nil {
@@ -90,9 +99,6 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 	}
 	if dns != nil {
 		dns.Close()
-	}
-	for _, n := range nodes {
-		n.Close()
 	}
 	return nil
 }

@@ -43,7 +43,7 @@ func snapshotRequestTo(conn *net.UDPConn, peer *net.UDPAddr) ([]byte, error) {
 // every interval it pulls each peer's aggregated snapshot, and a service node
 // also pushes its announcements and bye to them. Pulls go out of a dedicated
 // socket so replies are not lost to other processes sharing the sync port.
-func (n *Node) StartPeers(peers []string, syncPort int) error {
+func (n *Node) StartPeers(peers []string) error {
 	if len(peers) == 0 {
 		return nil
 	}
@@ -52,17 +52,20 @@ func (n *Node) StartPeers(peers []string, syncPort int) error {
 		return fmt.Errorf("peer socket: %w", err)
 	}
 	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		conn.Close()
+		return nil
+	}
 	n.peerConn = conn
 	n.peers = append([]string(nil), peers...)
-	n.peerPort = syncPort
-	n.mu.Unlock()
-	n.peerWG.Add(2)
+	n.readers.Add(2)
 	go func() {
-		defer n.peerWG.Done()
+		defer n.readers.Done()
 		n.peerReadLoop(conn)
 	}()
 	go func() {
-		defer n.peerWG.Done()
+		defer n.readers.Done()
 		n.peerPullLoop(conn)
 	}()
 	return nil
@@ -110,11 +113,11 @@ func (n *Node) peerPullLoop(conn *net.UDPConn) {
 
 func (n *Node) resolvePeers() []*net.UDPAddr {
 	n.mu.Lock()
-	peers, port := n.peers, n.peerPort
+	peers := n.peers
 	n.mu.Unlock()
 	out := make([]*net.UDPAddr, 0, len(peers))
 	for _, p := range peers {
-		if addr, err := PeerAddr(p, port); err == nil {
+		if addr, err := PeerAddr(p, n.port); err == nil {
 			out = append(out, addr)
 		}
 	}
