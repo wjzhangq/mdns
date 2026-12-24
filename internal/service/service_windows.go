@@ -51,10 +51,6 @@ func Install(exe string, args []string) (string, error) {
 		logFile = abs
 	}
 	args = setFlag(args, "log-file", logFile)
-	tr := winCommandLine(append([]string{exe}, args...))
-	if len(tr) > 261 {
-		return "", fmt.Errorf("schtasks /TR exceeds 261 characters; shorten the arguments or install the task manually")
-	}
 	if err := os.MkdirAll(filepath.Dir(LogFile()), 0o755); err != nil {
 		return "", err
 	}
@@ -64,13 +60,35 @@ func Install(exe string, args []string) (string, error) {
 	if err := os.WriteFile(logPathFile(), []byte(logFile+"\n"), 0o644); err != nil {
 		return "", err
 	}
-	out, err := exec.Command("schtasks", "/Create", "/TN", taskName,
-		"/TR", tr, "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F").CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("schtasks create: %v: %s", err, out)
+	if err := createTask(taskName, exe, args); err != nil {
+		return "", err
 	}
-	_, _ = exec.Command("schtasks", "/Run", "/TN", taskName).CombinedOutput()
+	// Ends an instance started with the previous arguments, if any.
+	if err := Restart(); err != nil {
+		return "", err
+	}
 	return "Task Scheduler: " + taskName, nil
+}
+
+// createTask registers the task, replacing an existing one of that name.
+func createTask(name, exe string, args []string) error {
+	f, err := os.CreateTemp("", "mdnsd-task-*.xml")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(utf16File(taskXML(exe, args)))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	out, err := exec.Command("schtasks", "/Create", "/TN", name, "/XML", f.Name(), "/F").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("schtasks create: %v: %s", err, out)
+	}
+	return nil
 }
 
 // Status returns the scheduled task details.
@@ -98,6 +116,8 @@ func Logs(w io.Writer, lines int, follow bool, stop <-chan struct{}) error {
 
 // Uninstall removes the scheduled task.
 func Uninstall() error {
+	// Deleting a task leaves its running instance alive.
+	_, _ = exec.Command("schtasks", "/End", "/TN", taskName).CombinedOutput()
 	out, err := exec.Command("schtasks", "/Delete", "/TN", taskName, "/F").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("schtasks delete: %v: %s", err, out)
