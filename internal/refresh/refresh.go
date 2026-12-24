@@ -67,10 +67,16 @@ func New(cfg Config) *Refresher {
 	}
 	if cfg.Lookup == nil {
 		cfg.Lookup = func(ctx context.Context, fqdn string) ([]net.IP, error) {
-			addrs, err := net.DefaultResolver.LookupIPAddr(ctx, fqdn)
+			// Ask only for A, then drop anything that is not IPv4, so the
+			// "refresh: name -> [...]" log cannot print an AAAA address.
+			addrs, err := net.DefaultResolver.LookupIP(ctx, "ip4", fqdn)
 			ips := make([]net.IP, 0, len(addrs))
-			for _, a := range addrs {
-				ips = append(ips, a.IP)
+			for _, ip := range addrs {
+				v4 := ip.To4()
+				if v4 == nil {
+					continue
+				}
+				ips = append(ips, append(net.IP(nil), v4...))
 			}
 			return ips, err
 		}
