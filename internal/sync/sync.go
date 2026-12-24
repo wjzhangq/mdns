@@ -231,8 +231,8 @@ func splitEntries(entries []registry.Entry) [][]registry.Entry {
 // all of them costs traffic that grows with the square of their number.
 const (
 	fewReplies    = 3
-	repliesWithin = 300 * time.Millisecond // ask everyone when nobody finished by then
-	replyGrace    = 200 * time.Millisecond // wait for further replies after a complete one
+	repliesWithin = 300 * time.Millisecond // wait for the first complete reply
+	replyGrace    = 200 * time.Millisecond // wait for the others after it
 )
 
 // RequestSnapshot returns the merged registry of the nodes on the link of
@@ -293,18 +293,17 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 	merged := map[string]registry.Entry{}
 	claims := map[string]map[string]registry.Claim{}
 	progress := map[string]*chunkProgress{}
-	linkHosts := map[string]bool{} // hosts reported by nodes on the link
-	linkDone := map[string]bool{}  // nodes on the link that delivered everything
+	linkDone := map[string]bool{} // nodes on the link that delivered everything
 	askedAll := link == nil
 
-	start := time.Now()
-	end := start.Add(timeout)
+	end := time.Now().Add(timeout)
 	deadline := end
+	linkDeadline := time.Now().Add(repliesWithin) // for the limited request
 	buf := make([]byte, 9000)
 	for {
 		wait := deadline
-		if t := start.Add(repliesWithin); !askedAll && len(linkDone) == 0 && t.Before(wait) {
-			wait = t
+		if !askedAll && len(linkDone) < fewReplies {
+			wait = earlier(wait, linkDeadline)
 		}
 		replyConn.SetReadDeadline(wait)
 		n, src, err := replyConn.ReadFromUDP(buf)
@@ -312,13 +311,14 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
 				return nil, err
 			}
-			// Fewer replies than asked for: the chosen nodes are gone, or those
-			// that did answer do not know the link well yet.
+			// Fewer replies than asked for: there are no more nodes, or the
+			// chosen ones are gone and those that did answer may have just
+			// started and know little. The replies do not tell which.
 			now := time.Now()
-			if !askedAll && len(linkDone) < max(1, min(fewReplies, len(linkHosts))) && now.Before(end) {
+			if !askedAll && len(linkDone) < fewReplies && now.Before(end) {
 				askedAll = true
 				_ = link.requestSnapshot("", replyConn, 0)
-				if deadline = end; len(linkDone) > 0 {
+				if deadline = end; len(linkDone) > 0 && len(pending) == 0 {
 					deadline = earlier(end, now.Add(replyGrace))
 				}
 				continue
@@ -335,9 +335,6 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		now := time.Now()
 		fromPeer := peerIPs[src.IP.String()]
 		for _, e := range m.Entries {
-			if !fromPeer {
-				linkHosts[e.Hostname] = true
-			}
 			addClaims(claims, e, now)
 			if cur, ok := merged[e.Hostname]; !ok || registry.Supersedes(e, cur) {
 				e.ExpiresAt = now.Add(e.TTL(90 * time.Second))
@@ -347,6 +344,9 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		if trackChunk(progress, m) {
 			delete(pending, src.IP.String())
 			if !fromPeer {
+				if len(linkDone) == 0 {
+					linkDeadline = now.Add(replyGrace)
+				}
 				linkDone[m.Origin] = true
 			}
 			if len(pending) == 0 {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wjzhangq/mdns/internal/netutil"
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/testnet"
 )
@@ -117,6 +118,56 @@ func TestSnapshotAsksEveryoneWhenChosenNodesAreGone(t *testing.T) {
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("took %v", d)
+	}
+}
+
+// TestSnapshotAsksEveryoneAfterTooFewReplies has one node that knows only
+// itself answer the limited request, while a second node was not chosen.
+func TestSnapshotAsksEveryoneAfterTooFewReplies(t *testing.T) {
+	const port = 15484
+	iface := testnet.Iface(t)
+	conn, err := netutil.ListenGroup(iface, &net.UDPAddr{IP: net.ParseIP(testGroup), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	go func() {
+		buf := make([]byte, 9000)
+		for {
+			n, _, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			m, err := decode(buf[:n])
+			if err != nil || m.Type != TypeSnapshotRequest {
+				continue
+			}
+			answer := func(origin string) Message {
+				e := registry.Entry{Origin: origin, Hostname: origin, Seq: 1}
+				return Message{Type: TypeSnapshot, Origin: origin, Entries: []registry.Entry{e}, Chunks: 1}
+			}
+			msgs := []Message{answer("fresh")}
+			if m.MaxReplies == 0 {
+				msgs = append(msgs, answer("other"))
+			}
+			_ = sendUnicastBatch(m.ReplyAddr, msgs)
+		}
+	}()
+	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	for name, peers := range map[string][]string{"link only": nil, "silent peer": {silent.LocalAddr().String()}} {
+		t.Run(name, func(t *testing.T) {
+			entries, err := RequestSnapshotWithPeers(iface, testGroup, port, peers, 900*time.Millisecond)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 2 {
+				t.Fatalf("got %+v, want both hosts", entries)
+			}
+		})
 	}
 }
 

@@ -105,8 +105,8 @@ Message `type` values:
   announce from the requester's subnet by `sha256(reply_addr | origin)` and
   answers when it is among the first 3; origins learned through `--peer` do not
   count. The requester repeats the request without the field, which every node
-  answers, when nobody has finished after 300ms or when fewer nodes answered
-  than expected. Older versions ignore the field and always answer.
+  answers, when nobody has finished after 300ms or fewer than 3 have 200ms after
+  the first. Older versions ignore the field and always answer.
   Consumer nodes never reply.
 - `bye{origin}`: graceful shutdown; receivers drop entries of that origin.
 
