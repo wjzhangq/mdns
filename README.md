@@ -263,7 +263,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-工作流会以 `CGO_ENABLED=0` 编译 Windows x64、Linux x64、Linux ARM64、macOS ARM64 四个版本，每个版本将 `mdnsd`、`mdns-cli`、`README.md` 打成一个 zip 及对应 `.sha256`，并发布到该标签的 GitHub Release。`workflow_dispatch` 可手动触发构建（仅产出 artifacts，不发布 Release）。
+工作流会以 `CGO_ENABLED=0` 编译 Windows x64、Linux x64、Linux ARM64、macOS ARM64 四个版本，每个版本将 `mdnsd`、`mdns-cli`、`README.md`、`LICENSE` 打成一个 zip 及对应 `.sha256`，并发布到该标签的 GitHub Release。`workflow_dispatch` 可手动触发构建（仅产出 artifacts，不发布 Release）。
 
 ## 目录结构
 
@@ -308,3 +308,7 @@ docs/design.md   协议与记录格式
 - macOS 15 起，程序需要「本地网络」权限才能收发组播，否则发送时报 `no route to host`。从「终端」或 SSH 运行以及以 root 运行不受限制，但 `service install` 安装的 LaunchAgent 受限制：请在「系统设置 > 隐私与安全性 > 本地网络」中允许 `mdnsd`；列表里没有它时，可改为在「终端」中前台运行。日志中的组播自检告警会提示这个问题。
 - 组播需二层可达；Wi-Fi 客户端隔离或交换机 IGMP snooping 会阻断发现，可用 `mdns-cli doctor` 排查；跨网段用 `--peer`。
 - 主机名冲突只标记不阻断：同名时仍按 `seq` 决胜，请根据 `query` 列出的声明者自行改名。
+
+## 许可证
+
+[MIT](LICENSE)
