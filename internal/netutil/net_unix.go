@@ -34,20 +34,17 @@ func ListenReuseUDP(port int) (*net.UDPConn, error) {
 }
 
 // SetMulticastInterface selects the outgoing interface and enables loopback.
-func SetMulticastInterface(conn *net.UDPConn, ip net.IP) error {
-	v4 := ip.To4()
-	if v4 == nil {
+func SetMulticastInterface(conn *net.UDPConn, iface *net.Interface) error {
+	if iface == nil {
 		return nil
 	}
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return err
 	}
-	var addr [4]byte
-	copy(addr[:], v4)
 	var serr error
 	if err := raw.Control(func(fd uintptr) {
-		if e := syscall.SetsockoptInet4Addr(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, addr); e != nil {
+		if e := setMulticastIf(int(fd), iface); e != nil {
 			serr = e
 			return
 		}
