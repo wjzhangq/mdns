@@ -152,8 +152,10 @@ func (s *monitorState) apply(e registry.Entry, now time.Time) *MonitorEvent {
 		if run < 0 || (run == 0 && e.Seq < cur.entry.Seq) {
 			return nil
 		}
+		e.InheritTTL(cur.entry)
 		if run == 0 && e.Seq == cur.entry.Seq {
 			cur.seenAt = now
+			cur.entry.TTLMs = e.TTLMs
 			if ContentEqual(cur.entry, e) {
 				return nil
 			}

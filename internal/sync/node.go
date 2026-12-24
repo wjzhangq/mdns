@@ -88,12 +88,13 @@ func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
 	if burst {
 		n.senders.Add(1)
 	}
-	n.mu.Unlock()
+	// Registry updates stay under n.mu so that refreshAndAnnounce cannot put
+	// the previous name back.
 	if renamedFrom != "" {
 		n.Reg.Remove(n.Origin, renamedFrom)
 	}
-	// Keep the local entry fresh in the registry too.
 	n.Reg.Apply(announced, now)
+	n.mu.Unlock()
 	if burst {
 		go func() {
 			defer n.senders.Done()
@@ -174,14 +175,15 @@ func (n *Node) announceLoop() {
 func (n *Node) refreshAndAnnounce() {
 	n.mu.Lock()
 	e := n.local
-	n.mu.Unlock()
 	if e.Hostname == "" {
+		n.mu.Unlock()
 		return
 	}
 	now := time.Now()
 	if !n.Reg.Refresh(n.Origin, now) {
 		n.Reg.Apply(e, now)
 	}
+	n.mu.Unlock()
 	n.send(Message{Type: TypeAnnounce, Origin: n.Origin, Seq: e.Seq, Entries: []registry.Entry{e}})
 }
 

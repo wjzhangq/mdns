@@ -328,3 +328,46 @@ func TestRemoveKeepsOtherOrigins(t *testing.T) {
 		t.Fatal("entry not removed")
 	}
 }
+
+func TestRelayedAgeIsJudgedByKnownTTL(t *testing.T) {
+	r := New(10 * time.Second)
+	now := time.Now()
+	e := Entry{Origin: "slow", Hostname: "slow", Seq: 1, TTLMs: time.Minute.Milliseconds()}
+	r.Apply(e, now)
+	relayed := e
+	relayed.TTLMs, relayed.AgeMs = 0, (20 * time.Second).Milliseconds()
+	if !r.Touch(relayed, now.Add(30*time.Second)) {
+		t.Fatal("a repeat relayed without ttl_ms was treated as expired")
+	}
+	relayed.Seq = 2
+	if !r.Apply(relayed, now.Add(35*time.Second)) {
+		t.Fatal("an update relayed without ttl_ms was treated as expired")
+	}
+}
+
+func TestOtherClaimantTakesOverHostname(t *testing.T) {
+	for name, drop := range map[string]func(*Registry){
+		"rename": func(r *Registry) { r.Remove("a", "dev") },
+		"bye":    func(r *Registry) { r.RemoveOrigin("a") },
+	} {
+		for _, first := range []string{"a", "b"} {
+			r := New(time.Minute)
+			now := time.Now()
+			seq := map[string]uint64{"a": 5, "b": 2}
+			second := map[string]string{"a": "b", "b": "a"}[first]
+			r.Apply(Entry{Origin: first, Hostname: "dev", Seq: seq[first]}, now)
+			r.Apply(Entry{Origin: second, Hostname: "dev", Seq: seq[second]}, now)
+			if got := r.List(); len(got) != 1 || got[0].Origin != "a" {
+				t.Fatalf("%s: before = %+v", name, got)
+			}
+			drop(r)
+			if got := r.List(); len(got) != 1 || got[0].Origin != "b" || got[0].Conflict != nil {
+				t.Fatalf("%s, %s first: after = %+v", name, first, got)
+			}
+			r.RemoveOrigin("b")
+			if got := r.List(); len(got) != 0 {
+				t.Fatalf("%s: left over %+v", name, got)
+			}
+		}
+	}
+}
