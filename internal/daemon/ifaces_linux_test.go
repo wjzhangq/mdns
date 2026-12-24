@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -120,6 +121,43 @@ func TestServeWaitsForNetworkAndFollowsIt(t *testing.T) {
 	eventually(t, "scan failure logged", func() bool { return f.count("interface rescan failed") == 1 })
 	f.set(b)
 	eventually(t, "served on the second interface", func() bool { return addrs(b) == "[198.51.100.1] [198.51.100.1]" })
+}
+
+// TestServeRunsWhileOneInterfaceFails starts with an interface that cannot be
+// opened yet. It must neither stop the other one nor be forgotten.
+func TestServeRunsWhileOneInterfaceFails(t *testing.T) {
+	if !testnet.InNamespace(t) {
+		return
+	}
+	a, _ := testLinks(t)
+	late := platform.Iface{Net: net.Interface{Index: 99, Name: "late"}, IPs: []net.IP{net.IPv4(203, 0, 113, 1).To4()}}
+	f := &fakeNet{}
+	f.set(late, a)
+	const mdnsPort, syncPort = 15477, 15478
+	startRunner(t, f, config.ModeService, mdnsPort, syncPort)
+	served := func(ifc platform.Iface) func() bool {
+		return func() bool {
+			es, _ := peersync.RequestSnapshot(&ifc.Net, testGroup, syncPort, 200*time.Millisecond)
+			ips, _ := mdns.QueryIPs(&ifc.Net, testGroup, mdnsPort, "dev-test.local", 200*time.Millisecond)
+			// Linux hands the query to the responders of both interfaces.
+			return len(es) == 1 && slices.ContainsFunc(ips, ifc.IPs[0].Equal)
+		}
+	}
+	eventually(t, "served on the working interface", served(a))
+	time.Sleep(200 * time.Millisecond)
+	if n := f.count("retrying on the next interface scan"); n != 1 {
+		t.Fatalf("the failure was logged %d times, want 1", n)
+	}
+	if n := f.count("interface set changed"); n != 0 {
+		t.Fatalf("records were withdrawn and published again %d times", n)
+	}
+
+	testnet.IP(t, "link", "add", "late", "index", "99", "type", "veth", "peer", "name", "latep")
+	testnet.IP(t, "addr", "add", "203.0.113.1/24", "dev", "late")
+	testnet.IP(t, "link", "set", "latep", "up")
+	testnet.IP(t, "link", "set", "late", "up")
+	eventually(t, "served on the late interface", served(late))
+	eventually(t, "still served on the first one", served(a))
 }
 
 func TestConsumeWaitsForNetworkAndFollowsIt(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/platform"
+	peersync "github.com/wjzhangq/mdns/internal/sync"
 )
 
 const (
@@ -62,13 +63,23 @@ func (d *runner) watchIfaces(stop <-chan struct{}, apply func(ifaces []platform.
 	}
 }
 
+// openLinks opens the sync channel at startup. Interfaces that fail are left to
+// the next scan as long as one works; warn is their error.
+func openLinks(node *peersync.Node, ifaces []platform.Iface) (warn, err error) {
+	err = node.SetInterfaces(netIfaces(ifaces))
+	if node.Linked() {
+		return err, nil
+	}
+	return nil, err
+}
+
 // logLinkError logs err unless it repeats prev, and returns its text.
 func (d *runner) logLinkError(prev string, err error) string {
 	if err == nil {
 		return ""
 	}
 	if err.Error() != prev {
-		d.logf("warning: sync channel: %v; retrying on the next interface scan", err)
+		d.logf("warning: %v; retrying on the next interface scan", err)
 	}
 	return err.Error()
 }

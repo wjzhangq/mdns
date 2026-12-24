@@ -144,6 +144,13 @@ func (n *Node) SetInterfaces(ifaces []net.Interface) error {
 	return errors.Join(errs...)
 }
 
+// Linked reports whether any interface is in use.
+func (n *Node) Linked() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.links) > 0
+}
+
 // SetLocal updates the node's own entry and announces it immediately.
 func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
 	n.mu.Lock()

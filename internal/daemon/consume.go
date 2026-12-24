@@ -19,9 +19,11 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 	started := time.Now()
 	node := d.newNode(false)
 	defer node.Close()
-	if err := node.SetInterfaces(netIfaces(ifaces)); err != nil {
+	warn, err := openLinks(node, ifaces)
+	if err != nil {
 		return err
 	}
+	linkErr := d.logLinkError("", warn)
 	logf("consumer mode: listening on %s, not publishing", ifaceNames(ifaces))
 	if err := node.StartPeers(cfg.Peers); err != nil {
 		return err
@@ -76,7 +78,6 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 		refresher.Run(stop)
 	}()
 
-	linkErr := ""
 	d.watchIfaces(stop, func(now []platform.Iface, reopen bool) {
 		if reopen {
 			_ = node.SetInterfaces(nil)

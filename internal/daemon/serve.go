@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -38,9 +39,9 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 	if err := platform.MulticastSelfCheck(&ifaces[0].Net, cfg.Group); err != nil {
 		logf("warning: %v", err)
 	}
-	responders, actual, err := startResponders(cfg, ifaces, buildTXT(entry))
-	if err != nil {
-		return err
+	responders, actual, respWarn := startResponders(cfg, ifaces, buildTXT(entry))
+	if len(responders) == 0 {
+		return respWarn
 	}
 	if actual != cfg.Hostname {
 		logf("hostname %q in use, using %q instead", cfg.Hostname, actual)
@@ -48,7 +49,7 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 	entry.Hostname = actual
 
 	node := d.newNode(true)
-	err = node.SetInterfaces(netIfaces(ifaces))
+	syncWarn, err := openLinks(node, ifaces)
 	if err == nil {
 		err = node.StartPeers(cfg.Peers)
 	}
@@ -68,6 +69,7 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 		entry:      entry,
 		responders: responders,
 		ifaceIPs:   ipsByLink(ifaces),
+		linkErr:    d.logLinkError("", errors.Join(syncWarn, respWarn)),
 	}
 	txt := buildTXT(entry)
 	for _, r := range responders {
@@ -107,7 +109,7 @@ type serviceRuntime struct {
 	mu         sync.Mutex
 	entry      registry.Entry
 	responders map[linkID]*mdns.Responder
-	ifaceIPs   map[linkID][]net.IP
+	ifaceIPs   map[linkID][]net.IP // the interfaces in use, also those without a responder
 	linkErr    string
 }
 
@@ -196,12 +198,13 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 	if reopen {
 		_ = s.node.SetInterfaces(nil)
 	}
-	s.linkErr = s.logLinkError(s.linkErr, s.node.SetInterfaces(netIfaces(ifaces)))
+	linkErr := s.node.SetInterfaces(netIfaces(ifaces))
+	defer func() { s.linkErr = s.logLinkError(s.linkErr, linkErr) }()
 
-	sameSet := !reopen && len(ifaces) == len(s.responders)
+	sameSet := !reopen && len(ifaces) == len(s.ifaceIPs)
 	if sameSet {
 		for _, ifc := range ifaces {
-			if _, ok := s.responders[idOf(ifc)]; !ok {
+			if _, ok := s.ifaceIPs[idOf(ifc)]; !ok {
 				sameSet = false
 				break
 			}
@@ -215,8 +218,9 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 		}
 		s.responders = map[linkID]*mdns.Responder{}
 		responders, actual, err := startResponders(s.cfg, ifaces, buildTXT(s.entry))
-		if err != nil {
-			s.logf("interface change: rebuild responders failed: %v", err)
+		linkErr = errors.Join(linkErr, err)
+		if len(responders) == 0 {
+			s.ifaceIPs = nil
 			return
 		}
 		s.responders = responders
@@ -244,6 +248,16 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 	for _, ifc := range ifaces {
 		id := idOf(ifc)
 		r := s.responders[id]
+		if r == nil {
+			r = newResponder(s.cfg, ifc, s.entry.Hostname, txt)
+			if err := r.StartAs(s.entry.Hostname); err != nil {
+				linkErr = errors.Join(linkErr, err)
+				continue
+			}
+			s.responders[id] = r
+			s.ifaceIPs[id] = ifc.IPs
+			continue
+		}
 		r.Rejoin()
 		if !sameIPs(s.ifaceIPs[id], ifc.IPs) {
 			s.ifaceIPs[id] = ifc.IPs
@@ -257,26 +271,32 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 	}
 }
 
-func startResponders(cfg config.Config, ifaces []platform.Iface, txt []string) (map[linkID]*mdns.Responder, string, error) {
+// startResponders publishes on every interface it can. The first one that works
+// decides the hostname. err covers the interfaces that failed.
+func startResponders(cfg config.Config, ifaces []platform.Iface, txt []string) (out map[linkID]*mdns.Responder, hostname string, err error) {
 	if len(ifaces) == 0 {
 		return nil, "", fmt.Errorf("no interfaces selected")
 	}
-	out := map[linkID]*mdns.Responder{}
-	first := newResponder(cfg, ifaces[0], cfg.Hostname, txt)
-	if err := first.Start(); err != nil {
-		return nil, "", err
-	}
-	actual := first.Hostname()
-	out[idOf(ifaces[0])] = first
-	for _, ifc := range ifaces[1:] {
-		r := newResponder(cfg, ifc, actual, txt)
-		if err := r.StartAs(actual); err != nil {
-			closeResponders(out)
-			return nil, "", err
+	out = map[linkID]*mdns.Responder{}
+	var errs []error
+	for _, ifc := range ifaces {
+		var r *mdns.Responder
+		var err error
+		if len(out) == 0 {
+			r = newResponder(cfg, ifc, cfg.Hostname, txt)
+			err = r.Start()
+		} else {
+			r = newResponder(cfg, ifc, hostname, txt)
+			err = r.StartAs(hostname)
 		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		hostname = r.Hostname()
 		out[idOf(ifc)] = r
 	}
-	return out, actual, nil
+	return out, hostname, errors.Join(errs...)
 }
 
 func newResponder(cfg config.Config, ifc platform.Iface, hostname string, txt []string) *mdns.Responder {

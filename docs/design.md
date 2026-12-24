@@ -203,6 +203,8 @@ it.
 3. `--iface` overrides auto selection.
 4. With no usable interface at startup, both modes log the reason once and retry
    every 5s instead of exiting. A misspelled `--iface` therefore waits too.
+   An interface that cannot be opened is retried on each rescan while the others
+   are used; only when none works does the process exit.
 5. A multicast self-check runs on startup in service mode.
 6. Both modes rescan every 30s (`internal/daemon/ifaces.go`). The sync channel
    uses every selected interface: a new, re-plugged or re-addressed one gets new
