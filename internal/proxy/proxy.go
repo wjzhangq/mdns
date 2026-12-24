@@ -90,6 +90,17 @@ func (p *Publisher) SetIfaces(ifaces []*net.Interface) {
 	p.withdrawAll()
 }
 
+// Rejoin restores the multicast membership of interfaces that lost it.
+func (p *Publisher) Rejoin() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, cur := range p.active {
+		for _, r := range cur.responders {
+			r.Rejoin()
+		}
+	}
+}
+
 // Sync reconciles the published set with the registry.
 func (p *Publisher) Sync() {
 	nets := p.cfg.LocalNets

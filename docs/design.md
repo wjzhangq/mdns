@@ -206,8 +206,9 @@ it.
 5. A multicast self-check runs on startup in service mode.
 6. Both modes rescan every 30s (`internal/daemon/ifaces.go`). The sync channel
    uses every selected interface: a new, re-plugged or re-addressed one gets new
-   sockets and a fresh snapshot request, unchanged ones are left alone. Service
-   mode re-publishes; consumer mode moves proxied records and queries all known
+   sockets and a fresh snapshot request, unchanged ones only renew
+   their group membership, in case the interface went away and came back between
+   two scans. Service mode re-publishes; consumer mode moves proxied records and queries all known
    hosts again. While a rescan fails nothing changes, and the first success
    after it reopens all sockets.
 

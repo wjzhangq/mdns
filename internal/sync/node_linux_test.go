@@ -2,6 +2,7 @@ package sync
 
 import (
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -74,6 +75,54 @@ func TestNodeSyncsOnEveryInterface(t *testing.T) {
 	if got := announceSources(t, port, 400*time.Millisecond); !got["198.51.100.1"] {
 		t.Fatalf("announced from %v, want 198.51.100.1", got)
 	}
+}
+
+// TestRescanRestoresLostMembership covers an interface that went away and came
+// back between two scans with the same index and address.
+func TestRescanRestoresLostMembership(t *testing.T) {
+	if !testnet.InNamespace(t) {
+		return
+	}
+	testnet.IP(t, "link", "set", "lo", "up")
+	a := testnet.AddLink(t, "ta", "192.0.2.1/24")
+	const port = 15473
+	reg := registry.New(time.Minute)
+	n := NewNode(NodeConfig{Origin: "listener", Registry: reg, Group: testGroup, Port: port, Interval: time.Minute, TTL: time.Minute})
+	defer n.Close()
+	if err := n.SetInterfaces([]net.Interface{a}); err != nil {
+		t.Fatal(err)
+	}
+	link := n.links[keyOf(a)]
+	raw, err := link.conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var derr error
+	if err := raw.Control(func(fd uintptr) {
+		derr = syscall.SetsockoptIPMreqn(int(fd), syscall.IPPROTO_IP, syscall.IP_DROP_MEMBERSHIP,
+			&syscall.IPMreqn{Multiaddr: [4]byte{224, 0, 0, 251}, Ifindex: int32(a.Index)})
+	}); err != nil || derr != nil {
+		t.Fatal(err, derr)
+	}
+	announce := func(host string) {
+		e := registry.Entry{Hostname: host, Origin: host, Seq: 1, UpdatedAt: time.Now()}
+		if err := link.SendMulticast(Message{Type: TypeAnnounce, Origin: host, Seq: 1, Entries: []registry.Entry{e}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	announce("lost")
+	time.Sleep(200 * time.Millisecond)
+	if len(reg.Find("lost")) != 0 {
+		t.Fatal("still received after leaving the group")
+	}
+	if err := n.SetInterfaces([]net.Interface{a}); err != nil {
+		t.Fatal(err)
+	}
+	if n.links[keyOf(a)] != link {
+		t.Fatal("the link was reopened")
+	}
+	announce("back")
+	waitFor(t, "membership was not restored", func() bool { return len(reg.Find("back")) == 1 })
 }
 
 func TestRequestAnsweredOncePerNode(t *testing.T) {

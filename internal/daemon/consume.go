@@ -83,6 +83,9 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 		}
 		linkErr = d.logLinkError(linkErr, node.SetInterfaces(netIfaces(now)))
 		if !reopen && linksID(now) == linksID(*current.Load()) {
+			if proxyPub != nil {
+				proxyPub.Rejoin()
+			}
 			return
 		}
 		current.Store(&now)

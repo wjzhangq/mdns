@@ -244,6 +244,7 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 	for _, ifc := range ifaces {
 		id := idOf(ifc)
 		r := s.responders[id]
+		r.Rejoin()
 		if !sameIPs(s.ifaceIPs[id], ifc.IPs) {
 			s.ifaceIPs[id] = ifc.IPs
 			r.UpdateIPs(ifc.IPs, txt)

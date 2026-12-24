@@ -15,6 +15,18 @@ func ListenGroup(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, error) 
 	return net.ListenMulticastUDP("udp4", iface, addr)
 }
 
+// RejoinGroup restores the membership of a socket from ListenGroup or
+// ListenGroupOnly if iface lost it, for example by going away and coming back.
+// A socket that is still a member is left alone.
+func RejoinGroup(conn *net.UDPConn, iface *net.Interface, group net.IP) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	// The usual result is an error saying that the socket is already a member.
+	_ = raw.Control(func(fd uintptr) { _ = joinGroup(int(fd), iface, [4]byte(group.To4())) })
+}
+
 // ListenGroupOnly joins the multicast group addr on iface and receives only
 // packets sent to that group. net.ListenMulticastUDP binds the wildcard address
 // instead, so a second process using it on the same host takes over the unicast

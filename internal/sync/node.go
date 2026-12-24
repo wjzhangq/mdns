@@ -90,7 +90,7 @@ func NewNode(cfg NodeConfig) *Node {
 }
 
 // SetInterfaces makes the node sync on exactly these interfaces. Interfaces it
-// already uses are left alone; each new one is asked for the hosts known there.
+// already uses stay open, with their group membership renewed; each new one is asked for the hosts known there.
 // When some cannot be opened the others are still used, and calling it again
 // retries the failed ones.
 func (n *Node) SetInterfaces(ifaces []net.Interface) error {
@@ -104,7 +104,8 @@ func (n *Node) SetInterfaces(ifaces []net.Interface) error {
 	for i := range ifaces {
 		key := keyOf(ifaces[i])
 		keep[key] = true
-		if n.links[key] != nil {
+		if tr := n.links[key]; tr != nil {
+			netutil.RejoinGroup(tr.conn, &ifaces[i], tr.group.IP)
 			continue
 		}
 		open := NewPassiveTransport

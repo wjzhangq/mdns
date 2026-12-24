@@ -126,6 +126,11 @@ func (r *Responder) UpdateIPs(ips []net.IP, txt []string) {
 	r.announce(false)
 }
 
+// Rejoin restores the multicast membership if the interface lost it.
+func (r *Responder) Rejoin() {
+	netutil.RejoinGroup(r.conn, r.cfg.Iface, r.groupAddr().IP)
+}
+
 // Close sends goodbye packets and stops the responder.
 func (r *Responder) Close() {
 	if r.conn == nil {
