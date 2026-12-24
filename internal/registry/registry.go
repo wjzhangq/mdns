@@ -113,7 +113,7 @@ func (r *Registry) SetLocal(e Entry, now time.Time) Entry {
 	}
 	// Drop IPv6 after the empty-list inherit, so an update that carries only
 	// IPv6 is stored with an empty IP list instead of looking like "no change".
-	e.IPs = ipv4Only(e.IPs)
+	e.IPs = IPv4Only(e.IPs)
 	e.UpdatedAt = now
 	e.ExpiresAt = now.Add(r.ttl)
 	e.heardAt = now
@@ -132,7 +132,7 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	if e.Hostname == "" || e.Origin == "" {
 		return false
 	}
-	e.IPs = ipv4Only(e.IPs)
+	e.IPs = IPv4Only(e.IPs)
 	heard, alive := r.heardAt(e, now)
 	if !alive {
 		return false
@@ -307,9 +307,9 @@ func (r *Registry) Find(q string) []Entry {
 	return out
 }
 
-// ipv4Only keeps IPv4 addresses, in 4-byte form, and drops everything else.
+// IPv4Only keeps IPv4 addresses, in 4-byte form, and drops everything else.
 // A host that arrived with only IPv6 is kept by the caller with an empty list.
-func ipv4Only(ips []net.IP) []net.IP {
+func IPv4Only(ips []net.IP) []net.IP {
 	if len(ips) == 0 {
 		return ips
 	}

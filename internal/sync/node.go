@@ -66,14 +66,19 @@ func (n *Node) SetLocal(e registry.Entry, now time.Time) registry.Entry {
 	e.Seq = n.seq + 1
 	n.seq = e.Seq
 	e.UpdatedAt = now
-	n.local = e
+	// Announce the same addresses the registry stores. The caller's copy keeps
+	// every interface address so the daemon can still tell a real change from
+	// this strip.
+	announced := e
+	announced.IPs = registry.IPv4Only(e.IPs)
+	n.local = announced
 	burst := n.respond && !n.closed
 	if burst {
 		n.senders.Add(1)
 	}
 	n.mu.Unlock()
 	// Keep the local entry fresh in the registry too.
-	n.Reg.Apply(e, now)
+	n.Reg.Apply(announced, now)
 	if burst {
 		go func() {
 			defer n.senders.Done()
