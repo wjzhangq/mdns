@@ -37,7 +37,10 @@ jobs:
         include:
           - os: ubuntu-latest
             flags: -race
+          # macOS 15 blocks multicast for programs without the Local Network
+          # permission, which the runner lacks. Root is exempt.
           - os: macos-latest
+            flags: -exec 'sudo -E'
           - os: windows-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
