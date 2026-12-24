@@ -66,7 +66,7 @@ type Transport struct {
 // unicast snapshot requests and announces on the sync port.
 func NewTransport(iface *net.Interface, group string, port int) (*Transport, error) {
 	gaddr := &net.UDPAddr{IP: net.ParseIP(group), Port: port}
-	conn, err := net.ListenMulticastUDP("udp4", iface, gaddr)
+	conn, err := netutil.ListenGroup(iface, gaddr)
 	return newTransport(iface, gaddr, conn, err)
 }
 

@@ -50,8 +50,34 @@ func SetMulticastInterface(conn *net.UDPConn, iface *net.Interface) error {
 	return serr
 }
 
-// ListenGroupOnly joins the multicast group addr on iface. Windows cannot bind
-// a socket to a group address, so unlike on Unix it also receives unicast.
+// ListenGroup joins the multicast group addr on iface. The socket also receives
+// unicast sent to the port.
+func ListenGroup(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, error) {
+	conn, err := net.ListenMulticastUDP("udp4", iface, addr)
+	if err != nil {
+		return nil, err
+	}
+	// ListenMulticastUDP turns IP_MULTICAST_LOOP off. Winsock applies that to
+	// receiving, so without this no process hears others on the same host.
+	raw, err := conn.SyscallConn()
+	if err == nil {
+		var serr error
+		err = raw.Control(func(fd uintptr) {
+			serr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_LOOP, 1)
+		})
+		if err == nil {
+			err = serr
+		}
+	}
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// ListenGroupOnly is ListenGroup: Windows cannot bind a socket to a group
+// address, so unlike on Unix it also receives unicast.
 func ListenGroupOnly(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, error) {
-	return net.ListenMulticastUDP("udp4", iface, addr)
+	return ListenGroup(iface, addr)
 }

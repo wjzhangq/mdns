@@ -9,6 +9,12 @@ import (
 	"syscall"
 )
 
+// ListenGroup joins the multicast group addr on iface. The socket also receives
+// unicast sent to the port.
+func ListenGroup(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, error) {
+	return net.ListenMulticastUDP("udp4", iface, addr)
+}
+
 // ListenGroupOnly joins the multicast group addr on iface and receives only
 // packets sent to that group. net.ListenMulticastUDP binds the wildcard address
 // instead, so a second process using it on the same host takes over the unicast

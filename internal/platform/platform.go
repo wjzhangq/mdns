@@ -249,7 +249,7 @@ func MulticastSelfCheck(iface *net.Interface, group string) error {
 		return fmt.Errorf("invalid multicast group %q", group)
 	}
 	gaddr := &net.UDPAddr{IP: gip, Port: port}
-	conn, err := net.ListenMulticastUDP("udp4", iface, gaddr)
+	conn, err := netutil.ListenGroup(iface, gaddr)
 	if err != nil {
 		return fmt.Errorf("join multicast group on %s: %w", iface.Name, err)
 	}
