@@ -221,6 +221,8 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 		linkErr = errors.Join(linkErr, err)
 		if len(responders) == 0 {
 			s.ifaceIPs = nil
+			// Sync may still be announcing our entry while mDNS retries.
+			s.updateLocalIPs(newIPs)
 			return
 		}
 		s.responders = responders
@@ -239,11 +241,7 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 		return
 	}
 
-	entryIPsChanged := !sameIPs(s.entry.IPs, newIPs)
-	if entryIPsChanged {
-		s.entry.IPs = newIPs
-		s.entry = s.node.SetLocal(s.entry, time.Now())
-	}
+	entryIPsChanged := s.updateLocalIPs(newIPs)
 	txt := buildTXT(s.entry)
 	for _, ifc := range ifaces {
 		id := idOf(ifc)
@@ -269,6 +267,16 @@ func (s *serviceRuntime) reconcile(ifaces []platform.Iface, reopen bool) {
 	if entryIPsChanged {
 		s.logf("addresses changed: %v", s.entry.IPs)
 	}
+}
+
+// updateLocalIPs runs under s.mu with the addresses from the interface scan.
+func (s *serviceRuntime) updateLocalIPs(ips []net.IP) bool {
+	if len(ips) == 0 || sameIPs(s.entry.IPs, ips) {
+		return false
+	}
+	s.entry.IPs = ips
+	s.entry = s.node.SetLocal(s.entry, time.Now())
+	return true
 }
 
 // startResponders publishes on every interface it can. The first one that works

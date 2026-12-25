@@ -3,6 +3,7 @@ package mdns
 import (
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/netutil"
@@ -148,18 +149,25 @@ func openSocket(iface *net.Interface, port int, gaddr *net.UDPAddr) (*net.UDPCon
 }
 
 func collect(conn *net.UDPConn, timeout, grace time.Duration, match func(Record) bool) ([]Record, error) {
-	deadline := time.Now().Add(timeout)
+	limit := time.Now().Add(timeout)
+	deadline := limit
 	buf := make([]byte, 9000)
 	var out []Record
-	seen := map[string]bool{}
+	type answerKey struct {
+		name       string
+		typ, class uint16
+		data       string
+	}
+	live := make(map[answerKey]int)
 	for {
 		conn.SetReadDeadline(deadline)
 		n, _, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				return out, nil
+				err = nil
 			}
-			return out, err
+			// Compact withdrawn records once, preserving the order of live answers.
+			return slices.DeleteFunc(out, func(r Record) bool { return r.TTL == 0 }), err
 		}
 		m, err := Unmarshal(buf[:n])
 		if err != nil || m.Flags&flagResponse == 0 {
@@ -169,14 +177,21 @@ func collect(conn *net.UDPConn, timeout, grace time.Duration, match func(Record)
 			if !match(r) {
 				continue
 			}
-			key := fmt.Sprintf("%s|%d|%x", r.Name, r.Type, r.Data)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, r)
-			if t := time.Now().Add(grace); len(out) == 1 && t.Before(deadline) {
-				deadline = t
+			key := answerKey{r.Name, r.Type, r.Class, string(r.Data)}
+			i, seen := live[key]
+			switch {
+			case r.TTL == 0 && seen:
+				out[i] = Record{}
+				delete(live, key)
+				if len(live) == 0 {
+					deadline = limit
+				}
+			case r.TTL != 0 && !seen:
+				live[key] = len(out)
+				out = append(out, r)
+				if t := time.Now().Add(grace); len(live) == 1 && t.Before(deadline) {
+					deadline = t
+				}
 			}
 		}
 	}

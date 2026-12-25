@@ -214,6 +214,43 @@ func TestWatchReportsEvents(t *testing.T) {
 	waitEvent(ChangeRemoved, "dev-watch")
 }
 
+func TestMonitorSnapshotRemainingTTL(t *testing.T) {
+	now := time.Now()
+	st := newMonitorState(10 * time.Second)
+	e := registry.Entry{Origin: "o", Hostname: "dev", Seq: 1, TTLMs: 20_000, AgeMs: 18_000}
+	if events := st.applySnapshot([]registry.Entry{e}, now); len(events) != 1 || !events[0].At.Equal(now) {
+		t.Fatalf("expected addition at receipt: %+v", events)
+	}
+	e.AgeMs, e.TTLMs = 19_000, 0
+	st.applySnapshot([]registry.Entry{e}, now.Add(time.Second))
+	if gone := st.expire(now.Add(2 * time.Second)); len(gone) != 1 {
+		t.Fatal("repeated snapshot extended the publisher's remaining TTL")
+	}
+}
+
+func TestMonitorDropsExpiredSnapshot(t *testing.T) {
+	now := time.Now()
+	st := newMonitorState(10 * time.Second)
+	e := registry.Entry{Origin: "o", Hostname: "dev", Seq: 1, AgeMs: 10_000}
+	if events := st.applySnapshot([]registry.Entry{e}, now); len(events) != 0 || len(st.list()) != 0 {
+		t.Fatal("added an expired snapshot")
+	}
+}
+
+func TestMonitorStaleRepeatAfterFreshAnnouncement(t *testing.T) {
+	now := time.Now()
+	st := newMonitorState(10 * time.Second)
+	e := registry.Entry{Origin: "o", Hostname: "dev", Seq: 1, AgeMs: 9_000}
+	st.apply(e, now)
+	e.AgeMs = 0
+	st.applyAnnounce(e, now.Add(time.Second))
+	e.AgeMs = 8_000
+	st.applySnapshot([]registry.Entry{e}, now.Add(2*time.Second))
+	if len(st.expire(now.Add(10*time.Second))) != 0 || len(st.expire(now.Add(11*time.Second))) != 1 {
+		t.Fatal("stale repeat changed the fresh announcement's expiry")
+	}
+}
+
 func TestMonitorKeepsPublisherTTL(t *testing.T) {
 	st := newMonitorState(90 * time.Second)
 	now := time.Now()

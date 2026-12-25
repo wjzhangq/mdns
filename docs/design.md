@@ -79,10 +79,12 @@ platform-specific code lives.
   not drop `<host>.local` while the daemon keeps running.
 - A query for a type the hostname does not have, such as AAAA, is answered with
   an NSEC record listing only A, so resolvers that ask for both do not wait.
-- TXT strings hold 255 bytes. Longer `svc=` and `ports=` lists continue in
-  `svc2=`, `svc3=`, ... at item boundaries, and a port with more than 6 types is
-  repeated. Older readers see only the first string.
-- `mdns-cli` stops listening 100ms after the first answer to a name query.
+- Local configuration rejects any TXT string above 255 UTF-8 bytes including
+  its key. Both merged service lists must fit independently. Readers still
+  accept numbered continuation keys from older releases. Reserve three bytes
+  of each host label for conflict suffixes (60 bytes before probing).
+- A positive answer starts a 100ms collection window. A zero-TTL goodbye
+  withdraws its matching record; losing the last answer restores the original deadline.
 - Queries are answered multicast; queries from a non-5353 source port are
   answered unicast with the query's ID and question, no cache-flush bit and a
   TTL of 10s (RFC 6762 section 6.7). Answers include only the related additional records
@@ -94,21 +96,27 @@ Message `type` values:
 
 - `announce{origin, seq, entries}`: on start/change a burst of 3, then every
   `--sync-interval` (default 30s). `removed` is reserved for origin removal.
-- `snapshot_request{origin, reply_addr, max_replies}`: sent multicast by `mdns-cli` or a new
-  node. A starting node retries after 1s, 2s and 4s until one responder has
-  delivered every chunk, and sets `origin` so that it does not answer itself.
-  A node hears a request once per interface it uses and answers it once.
-  Every service node replies unicast with its aggregated registry split into
-  `snapshot{origin, entries, chunk, chunks}` packets bounded to ~1230 bytes.
-- `max_replies`: every node holds the whole registry, so clients and starting
-  nodes ask only 3 to answer. Each node ranks the live origins it has heard
-  announce from the requester's subnet by `sha256(reply_addr | origin)` and
-  answers when it is among the first 3; origins learned through `--peer` do not
-  count. The requester repeats the request without the field, which every node
-  answers, when nobody has finished after 300ms or fewer than 3 have 200ms after
-  the first. Nodes still fetching the registry after a start answer only that
-  second request. Older versions ignore the field and always answer.
-  Consumer nodes never reply.
+- `snapshot_request{origin, reply_addr, max_replies, summaries, skip_digest}`:
+  clients and bootstrapping nodes request three full replies. Each service
+  ranks the origins heard directly on the requester's subnet by
+  `sha256(reply_addr | origin)`. Consumers never reply. A starting service
+  does not provide a full limited reply until its bootstrap finishes.
+- With `summaries` enabled, selected nodes send `snapshot` chunks carrying
+  a digest. Others send only `snapshot_summary{origin,digest}`. Hash input is
+  hostname-ordered publisher identity, run, sequence and conflict versions,
+  not local clocks or relayed age. The digest is a version hint, not a proof
+  of freshness. Each chunk set must have a consistent origin, digest and count.
+- If fewer than three origins finish, retry without a limit. Otherwise, if
+  any observed digest is missing, request full snapshots excluding up to three
+  covered digests (`skip_digest`, comma-separated). With matching views only
+  three full registries are normally sent. UDP loss and old nodes without
+  summaries can hide differences. Legacy requests still get no summaries.
+- CLI first round: at most 300ms, 200ms after the first complete reply or
+  half the timeout, whichever comes first. Bootstrap waits 1s initially,
+  then 2s, 4s and 8s if retries are needed. Full replies target 1232 bytes
+  per packet; a single entry is indivisible. Configuration preflights JSON
+  size against the 9000-byte receive buffer with a 512-byte runtime allowance;
+  automatic addresses and later conflicts are not known at parse time.
 - `bye{origin}`: graceful shutdown; receivers drop entries of that origin.
 
 Merge rule: key = hostname; higher `seq` wins; equal `seq` breaks ties by

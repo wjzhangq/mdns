@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -314,27 +316,28 @@ func (n *Node) bootstrap(tr *Transport) {
 		}
 		conn.Close()
 	}()
+	skip := ""
 	buf := make([]byte, 9000)
 	for i, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
 		maxReplies := 0
 		if i == 0 {
 			maxReplies = fewReplies
 		}
-		_ = tr.requestSnapshot(n.Origin, conn, maxReplies)
+		_ = tr.askRegistry(n.Origin, conn, maxReplies, skip)
+		skip = ""
 		_ = conn.SetReadDeadline(time.Now().Add(wait))
-		progress := map[string]*chunkProgress{}
-		complete := false
+		round := newSnapshotRound()
 		for {
 			nr, src, err := conn.ReadFromUDP(buf)
 			if err != nil {
 				break
 			}
 			m, err := decode(buf[:nr])
-			if err != nil || m.Type != TypeSnapshot || m.Origin == n.Origin {
+			if err != nil || (m.Type != TypeSnapshot && m.Type != TypeSummary) || m.Origin == n.Origin {
 				continue
 			}
 			n.handle(m, src.IP)
-			complete = trackChunk(progress, m) || complete
+			round.observe(m)
 		}
 		select {
 		case <-n.stop:
@@ -343,7 +346,13 @@ func (n *Node) bootstrap(tr *Transport) {
 			return
 		default:
 		}
-		if complete {
+		if i == 0 {
+			retry, exclude := round.retry()
+			if !retry {
+				return
+			}
+			skip = exclude
+		} else if len(round.complete) > 0 {
 			return
 		}
 	}
@@ -424,7 +433,17 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 			return
 		}
 		entries := n.Reg.List()
+		digest := ""
+		if m.Summaries || m.SkipDigest != "" {
+			digest = registryDigest(entries)
+			if slices.Contains(strings.Split(m.SkipDigest, ","), digest) {
+				return
+			}
+		}
 		if !n.chosen(m, srcIP, entries) {
+			if m.Summaries {
+				_ = sendUnicastBatch(m.ReplyAddr, []Message{{Type: TypeSummary, Origin: n.Origin, Digest: digest}})
+			}
 			return
 		}
 		chunks := splitEntries(entries)
@@ -434,6 +453,7 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 				Type:    TypeSnapshot,
 				Origin:  n.Origin,
 				Entries: c,
+				Digest:  digest,
 				Chunk:   i,
 				Chunks:  len(chunks),
 			})
@@ -448,7 +468,9 @@ func (n *Node) handle(m Message, srcIP net.IP) {
 func (n *Node) repeatedRequest(m Message, now time.Time) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if m.ReplyAddr == n.lastReq.ReplyAddr && m.MaxReplies == n.lastReq.MaxReplies && now.Sub(n.lastReqAt) < 100*time.Millisecond {
+	if m.ReplyAddr == n.lastReq.ReplyAddr && m.MaxReplies == n.lastReq.MaxReplies &&
+		m.SkipDigest == n.lastReq.SkipDigest && m.Summaries == n.lastReq.Summaries &&
+		now.Sub(n.lastReqAt) < 100*time.Millisecond {
 		return true
 	}
 	n.lastReq, n.lastReqAt = m, now

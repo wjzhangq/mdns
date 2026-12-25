@@ -142,9 +142,16 @@ func (s *monitorState) apply(e registry.Entry, now time.Time) *MonitorEvent {
 		return nil
 	}
 	cur, ok := s.entries[e.Hostname]
+	if ok && cur.entry.Origin == e.Origin {
+		e.InheritTTL(cur.entry)
+	}
+	heard, alive := e.HeardAt(now, s.ttl)
+	if !alive {
+		return nil
+	}
 	if !ok {
 		e = e.Clone()
-		s.entries[e.Hostname] = &trackedEntry{entry: e, seenAt: now}
+		s.entries[e.Hostname] = &trackedEntry{entry: e, seenAt: heard}
 		return &MonitorEvent{At: now, Kind: ChangeAdded, Entry: e.Clone()}
 	}
 	// A repeat still renews the entry and may carry another conflict marker.
@@ -152,12 +159,15 @@ func (s *monitorState) apply(e registry.Entry, now time.Time) *MonitorEvent {
 	if !repeat && !registry.Supersedes(e, cur.entry) {
 		return nil
 	}
-	if cur.entry.Origin == e.Origin {
-		e.InheritTTL(cur.entry)
+	if repeat && heard.Before(cur.seenAt) {
+		// The relay's conflict observation is independent of the origin's age.
+		conflict := e.Conflict
+		e, heard = cur.entry, cur.seenAt
+		e.Conflict = conflict
 	}
 	old := cur.entry
 	cur.entry = e.Clone()
-	cur.seenAt = now
+	cur.seenAt = heard
 	if ContentEqual(old, e) {
 		return nil
 	}
@@ -306,9 +316,10 @@ func Watch(ctx context.Context, opt Options, wopt WatchOptions, onChange func(Mo
 	}()
 
 	st := newMonitorState(wopt.TTL)
-	now := time.Now()
 	var lastSync time.Time
-	if entries, err := Fetch(opt); err == nil {
+	entries, fetchErr := Fetch(opt)
+	now := time.Now()
+	if fetchErr == nil {
 		st.applySnapshot(entries, now)
 		lastSync = now
 	}

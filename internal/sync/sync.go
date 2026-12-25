@@ -17,6 +17,7 @@ const (
 	TypeAnnounce        = "announce"
 	TypeSnapshotRequest = "snapshot_request"
 	TypeSnapshot        = "snapshot"
+	TypeSummary         = "snapshot_summary"
 	TypeBye             = "bye"
 )
 
@@ -25,18 +26,19 @@ const maxPacket = 1232
 
 type chunkProgress struct {
 	chunks int
+	digest string
 	got    map[int]bool
 }
 
 // trackChunk records one snapshot packet and reports whether its responder has
 // now delivered every chunk.
 func trackChunk(progress map[string]*chunkProgress, m Message) bool {
-	if m.Chunks <= 0 {
+	if m.Origin == "" || m.Chunks <= 0 || m.Chunk < 0 || m.Chunk >= m.Chunks {
 		return false
 	}
 	pr := progress[m.Origin]
-	if pr == nil || pr.chunks != m.Chunks {
-		pr = &chunkProgress{chunks: m.Chunks, got: map[int]bool{}}
+	if pr == nil || pr.chunks != m.Chunks || pr.digest != m.Digest {
+		pr = &chunkProgress{chunks: m.Chunks, digest: m.Digest, got: map[int]bool{}}
 		progress[m.Origin] = pr
 	}
 	pr.got[m.Chunk] = true
@@ -55,7 +57,10 @@ type Message struct {
 	Chunks    int              `json:"chunks,omitempty"`
 	// MaxReplies asks only this many nodes on the link to answer a snapshot
 	// request. Without it, and in older versions, every node answers.
-	MaxReplies int `json:"max_replies,omitempty"`
+	MaxReplies int    `json:"max_replies,omitempty"`
+	Summaries  bool   `json:"summaries,omitempty"`
+	Digest     string `json:"digest,omitempty"`
+	SkipDigest string `json:"skip_digest,omitempty"`
 }
 
 // Transport is a multicast socket dedicated to the sync channel on one
@@ -204,18 +209,20 @@ func decode(data []byte) (Message, error) {
 	return m, nil
 }
 
-// splitEntries divides entries so each chunk's JSON stays under maxPacket.
+// splitEntries targets maxPacket including the digest and chunk metadata.
+// An individual entry is indivisible and may exceed the target.
 func splitEntries(entries []registry.Entry) [][]registry.Entry {
 	var chunks [][]registry.Entry
 	var cur []registry.Entry
-	size := 128
+	const envelope = 160
+	size := envelope
 	for _, e := range entries {
 		e.ExpiresAt = time.Time{} // receivers compute their own
 		b, _ := json.Marshal(e)
 		if len(cur) > 0 && size+len(b)+1 > maxPacket {
 			chunks = append(chunks, cur)
 			cur = nil
-			size = 128
+			size = envelope
 		}
 		cur = append(cur, e)
 		size += len(b) + 1
@@ -226,8 +233,7 @@ func splitEntries(entries []registry.Entry) [][]registry.Entry {
 	return chunks
 }
 
-// How a snapshot is collected. Every node holds the whole registry, so asking
-// all of them costs traffic that grows with the square of their number.
+// Limit full replies on a converged link and reconcile divergent registries.
 const (
 	fewReplies    = 3
 	repliesWithin = 300 * time.Millisecond // wait for the first complete reply
@@ -256,7 +262,7 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		link, linkErr = newLinkRequester(iface, group, port)
 		if linkErr == nil {
 			defer link.send.Close()
-			linkErr = link.requestSnapshot("", replyConn, fewReplies)
+			linkErr = link.askRegistry("", replyConn, fewReplies, "")
 		}
 		if linkErr != nil {
 			if len(peers) == 0 {
@@ -291,9 +297,9 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 
 	merged := map[string]registry.Entry{}
 	claims := map[string]map[string]registry.Claim{}
-	progress := map[string]*chunkProgress{}
-	linkDone := map[string]bool{} // nodes on the link that delivered everything
-	askedAll := link == nil
+	round := newSnapshotRound()
+	peerProgress := map[string]*chunkProgress{}
+	linkSettled := link == nil
 
 	// Leave time to ask everyone when the timeout is short.
 	within, grace := min(repliesWithin, timeout/2), min(replyGrace, timeout/2)
@@ -304,7 +310,7 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 	buf := make([]byte, 9000)
 	for {
 		wait := deadline
-		if !askedAll && len(linkDone) < fewReplies {
+		if !linkSettled {
 			wait = earlier(wait, linkDeadline)
 		}
 		replyConn.SetReadDeadline(wait)
@@ -313,15 +319,20 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
 				return nil, err
 			}
-			// Fewer replies than asked for: there are no more nodes, or the
-			// chosen ones are gone and those that did answer may have just
-			// started and know little. The replies do not tell which.
+			// Reserve a second round for insufficient replies or missing versions.
 			now := time.Now()
-			if !askedAll && len(linkDone) < fewReplies && now.Before(end) {
-				askedAll = true
-				_ = link.requestSnapshot("", replyConn, 0)
+			if !linkSettled && now.Before(end) {
+				linkSettled = true
+				retry, skip := round.retry()
+				if !retry {
+					if now.Before(deadline) {
+						continue
+					}
+					break
+				}
+				_ = link.askRegistry("", replyConn, 0, skip)
 				notBefore = earlier(end, now.Add(within))
-				if deadline = end; len(linkDone) > 0 && len(pending) == 0 {
+				if deadline = end; len(round.complete) > 0 && len(pending) == 0 {
 					deadline = notBefore
 				}
 				continue
@@ -332,25 +343,28 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 			break
 		}
 		m, err := decode(buf[:n])
-		if err != nil || m.Type != TypeSnapshot {
+		if err != nil || (m.Type != TypeSnapshot && m.Type != TypeSummary) {
 			continue
 		}
 		now := time.Now()
-		fromPeer := peerIPs[src.IP.String()]
-		for _, e := range m.Entries {
-			addClaims(claims, e, now)
-			if cur, ok := merged[e.Hostname]; !ok || registry.Supersedes(e, cur) {
-				e.ExpiresAt = now.Add(e.TTL(90 * time.Second))
-				merged[e.Hostname] = e
+		// Direct peer requests do not ask for digests. A peer can also be on-link.
+		fromPeer := peerIPs[src.IP.String()] && m.Digest == ""
+		if m.Type == TypeSnapshot {
+			mergeSnapshot(merged, claims, m.Entries, now)
+		}
+		complete := false
+		if fromPeer {
+			complete = trackChunk(peerProgress, m)
+		} else {
+			first := len(round.complete) == 0
+			complete = round.observe(m)
+			if first && complete {
+				linkDeadline = earlier(linkDeadline, now.Add(grace))
 			}
 		}
-		if trackChunk(progress, m) {
-			delete(pending, src.IP.String())
-			if !fromPeer {
-				if len(linkDone) == 0 {
-					linkDeadline = now.Add(grace)
-				}
-				linkDone[m.Origin] = true
+		if complete {
+			if fromPeer {
+				delete(pending, src.IP.String())
 			}
 			if len(pending) == 0 {
 				t := now.Add(grace)
@@ -362,7 +376,12 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		}
 	}
 	out := make([]registry.Entry, 0, len(merged))
+	now := time.Now()
 	for _, e := range merged {
+		if !e.ExpiresAt.After(now) {
+			continue
+		}
+		e.AgeMs = max(0, (e.TTL(clientTTL) - e.ExpiresAt.Sub(now)).Milliseconds())
 		out = append(out, withClaims(e, claims[e.Hostname]))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
@@ -425,6 +444,11 @@ func newLinkRequester(iface *net.Interface, group string, port int) (*Transport,
 func (t *Transport) requestSnapshot(origin string, replyConn *net.UDPConn, maxReplies int) error {
 	replyAddr := localReplyAddr(t.iface, replyConn.LocalAddr().(*net.UDPAddr).Port)
 	return t.SendMulticast(Message{Type: TypeSnapshotRequest, Origin: origin, ReplyAddr: replyAddr, MaxReplies: maxReplies})
+}
+
+func (t *Transport) askRegistry(origin string, replyConn *net.UDPConn, limit int, skip string) error {
+	replyAddr := localReplyAddr(t.iface, replyConn.LocalAddr().(*net.UDPAddr).Port)
+	return t.SendMulticast(Message{Type: TypeSnapshotRequest, Origin: origin, ReplyAddr: replyAddr, MaxReplies: limit, Summaries: limit > 0, SkipDigest: skip})
 }
 
 func localReplyAddr(iface *net.Interface, port int) string {

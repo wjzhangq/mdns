@@ -79,6 +79,28 @@ func TestRefreshExtendsTTL(t *testing.T) {
 	}
 }
 
+func TestApplyRejectsOverflowingAge(t *testing.T) {
+	r := New(time.Minute)
+	if r.Apply(Entry{Origin: "o", Hostname: "dev", AgeMs: 1<<63 - 1}, time.Now()) {
+		t.Fatal("overflowing age treated as fresh")
+	}
+}
+
+func TestTouchRejectsPreviousRun(t *testing.T) {
+	now := time.Now()
+	r := New(10 * time.Second)
+	e := Entry{Origin: "o", Hostname: "dev", Seq: 1, StartedAt: now}
+	r.Apply(e, now)
+	e.StartedAt = now.Add(-time.Hour)
+	if r.Touch(e, now.Add(8*time.Second)) {
+		t.Fatal("previous run refreshed the current run with a reused sequence")
+	}
+	r.Expire(now.Add(11 * time.Second))
+	if len(r.List()) != 0 {
+		t.Fatal("previous run extended expiry")
+	}
+}
+
 func TestTouchRefreshesRepeatedEntry(t *testing.T) {
 	r := New(10 * time.Second)
 	now := time.Now()

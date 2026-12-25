@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"math"
 	"net"
 	"sort"
 	"strings"
@@ -122,7 +123,7 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	if sameOrigin {
 		e.InheritTTL(cur)
 	}
-	heard, alive := r.heardAt(e, now)
+	heard, alive := e.HeardAt(now, r.ttl)
 	if !alive {
 		r.mu.Unlock()
 		return false
@@ -180,18 +181,18 @@ func Supersedes(e, cur Entry) bool {
 	return e.Seq > cur.Seq || (e.Seq == cur.Seq && e.Origin > cur.Origin)
 }
 
-// Touch extends the TTL of the stored entry when e repeats it (same origin and
-// seq), so periodic re-announcements keep remote entries alive. It reports
+// Touch extends the TTL of the stored entry when e repeats it (same origin,
+// run and seq), so periodic re-announcements keep remote entries alive. It reports
 // whether an entry was refreshed.
 func (r *Registry) Touch(e Entry, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cur, ok := r.entries[e.Hostname]
-	if !ok || cur.Origin != e.Origin || cur.Seq != e.Seq {
+	if !ok || cur.Origin != e.Origin || cur.Seq != e.Seq || CompareRuns(e, cur) != 0 {
 		return false
 	}
 	e.InheritTTL(cur)
-	heard, alive := r.heardAt(e, now)
+	heard, alive := e.HeardAt(now, r.ttl)
 	if !alive || !heard.After(cur.heardAt) {
 		return false
 	}
@@ -202,14 +203,15 @@ func (r *Registry) Touch(e Entry, now time.Time) bool {
 	return true
 }
 
-// heardAt converts e's relayed age into the time its origin was last heard,
-// reporting false when that is already a full TTL ago.
-func (r *Registry) heardAt(e Entry, now time.Time) (time.Time, bool) {
-	age := time.Duration(e.AgeMs) * time.Millisecond
-	if age < 0 {
-		age = 0
+// HeardAt converts the relayed age to local time and reports whether the
+// entry is still alive. A missing or zero age means it was heard just now.
+func (e Entry) HeardAt(now time.Time, fallback time.Duration) (time.Time, bool) {
+	ageMs := max(e.AgeMs, 0)
+	if ageMs > math.MaxInt64/int64(time.Millisecond) {
+		return time.Time{}, false
 	}
-	if age >= e.TTL(r.ttl) {
+	age := time.Duration(ageMs) * time.Millisecond
+	if age >= e.TTL(fallback) {
 		return time.Time{}, false
 	}
 	return now.Add(-age), true

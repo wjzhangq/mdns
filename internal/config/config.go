@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wjzhangq/mdns/internal/registry"
 )
 
 const (
@@ -18,6 +21,10 @@ const (
 	DefaultSyncPort  = 5354
 	DefaultInterval  = 30 * time.Second
 	DefaultPortCheck = 15 * time.Second
+
+	// Leave room for the responder's conflict suffix (up to "-63").
+	maxHostnameLen = 60
+	maxTXTBytes    = 255
 )
 
 type Mode int
@@ -28,7 +35,7 @@ const (
 )
 
 var (
-	hostnameRe    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+	hostnameRe    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$`)
 	serviceTypeRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 )
 
@@ -84,11 +91,14 @@ const Usage = `usage:
   mdnsd --version
 
 serve only:
-  --host NAME              hostname to publish (default: this machine's name)
+  --host NAME              hostname, 1-60 characters (default: machine name truncated to 60)
   --service PORT[:TYPE,..] TCP service to publish, repeatable
-  --name TEXT              display name
-  --domain NAME            domain label shown by mdns-cli
+  --name TEXT              display name (up to 250 bytes)
+  --domain NAME            domain label shown by mdns-cli (up to 248 bytes)
   --port-check DURATION    how often service ports are probed (default 15s)
+
+  Each TXT string (name=, domain=, ports=, svc=) must fit in 255 bytes,
+  including the key and all merged services for each service list.
 
 consume only:
   --proxy-publish          publish hosts learned from --peer on this link
@@ -163,6 +173,12 @@ func ParseArgs(args []string) (Config, error) {
 			}
 			i++
 			val = rest[i]
+			if val == "-h" || val == "-help" || val == "--help" {
+				return cfg, ErrHelp
+			}
+			if strings.HasPrefix(val, "-") && val != "-" {
+				return cfg, fmt.Errorf("flag --%s requires a value before %q (use --%s=VALUE for a literal)", key, val, key)
+			}
 		}
 		switch key {
 		case "host":
@@ -272,7 +288,7 @@ func DefaultHostname() (string, error) {
 
 // SanitizeHostname converts an arbitrary host name into a valid DNS label:
 // lowercase, invalid characters replaced by "-", leading/trailing "-" trimmed,
-// and the result truncated to 63 characters.
+// and the result truncated to 60 characters.
 func SanitizeHostname(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	var b []byte
@@ -289,7 +305,7 @@ func SanitizeHostname(s string) string {
 			b = append(b, '-')
 			lastDash = true
 		}
-		if len(b) >= 63 {
+		if len(b) >= maxHostnameLen {
 			break
 		}
 	}
@@ -373,8 +389,80 @@ func (c *Config) Validate() error {
 		}
 		return nil
 	}
-	if len(c.Hostname) > 63 || !hostnameRe.MatchString(c.Hostname) {
-		return fmt.Errorf("invalid hostname %q", c.Hostname)
+	if len(c.Hostname) > maxHostnameLen || !hostnameRe.MatchString(c.Hostname) {
+		return fmt.Errorf("invalid hostname %q (expected a DNS label of 1-%d characters)", c.Hostname, maxHostnameLen)
+	}
+	osHost, _ := os.Hostname()
+	if err := c.validateTXT(osHost); err != nil {
+		return err
+	}
+	return c.validateSyncSize(osHost)
+}
+
+// Count the full lists before SplitTXT adds continuation keys. Match the
+// port:state and port:type+type:state items in daemon/entry.go, including
+// repeated ports for groups of more than six types and empty type fields.
+func (c *Config) validateTXT(osHost string) error {
+	const maxItemTypes = 6
+	ports, svc := len("ports="), len("svc=")
+	for i, spec := range c.Services {
+		if i != 0 {
+			ports++ // comma
+			svc++
+		}
+		digits := len(strconv.Itoa(int(spec.Port)))
+		ports += digits + len(":o")
+		for types := spec.Types; ; {
+			n := min(len(types), maxItemTypes)
+			svc += digits + len("::o") + len(strings.Join(types[:n], "+"))
+			types = types[n:]
+			if len(types) == 0 {
+				break
+			}
+			svc++ // comma before the next item for the same port
+		}
+	}
+	for _, field := range []struct {
+		key  string
+		size int
+	}{
+		{"name", len("name=") + len(c.Name)},
+		{"domain", len("domain=") + len(c.Domain)},
+		{"os", len("os=") + len(osHost)},
+		{"ports", ports},
+		{"svc", svc},
+	} {
+		if field.size > maxTXTBytes {
+			return fmt.Errorf("TXT %s= is %d bytes; maximum is %d bytes including the key", field.key, field.size, maxTXTBytes)
+		}
+	}
+	return nil
+}
+
+// Sync can split a snapshot between hosts, but never within one host. Size
+// the configured fields with the wire encoder so JSON escaping counts. Leave
+// room for the envelope, IDs, sequence, times, TTL and conflict suffix. Only
+// explicitly selected addresses are known before interface discovery.
+func (c *Config) validateSyncSize(osHost string) error {
+	const receiveBytes, runtimeBytes = 9000, 512
+	e := registry.Entry{Hostname: c.Hostname, OSHostname: osHost, DisplayName: c.Name, Domain: c.Domain}
+	seen := make(map[string]bool)
+	for _, ip := range c.IPs {
+		if v4 := ip.To4(); v4 != nil && !seen[v4.String()] {
+			seen[v4.String()] = true
+			e.IPs = append(e.IPs, v4)
+		}
+	}
+	for _, spec := range c.Services {
+		// Zero times have the same wire length as whole-second UTC probes.
+		e.Services = append(e.Services, registry.Service{Port: spec.Port, Types: spec.Types, State: "closed"})
+	}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return fmt.Errorf("encode sync entry: %w", err)
+	}
+	if len(b)+runtimeBytes > receiveBytes {
+		return fmt.Errorf("sync entry too large for the %d-byte receive buffer (reserving %d bytes for runtime fields)", receiveBytes, runtimeBytes)
 	}
 	return nil
 }
