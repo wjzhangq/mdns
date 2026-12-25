@@ -1,9 +1,12 @@
 package sync
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"sync"
@@ -129,8 +132,46 @@ func newSender(iface *net.Interface) (*net.UDPConn, error) {
 	return send, nil
 }
 
+// marshal encodes m as JSON and gzips it when that saves enough bytes to pay
+// for the CPU. Small messages stay plain so decoders without gzip support and
+// packet captures remain readable.
+func marshal(m Message) ([]byte, error) {
+	plain, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	if len(plain) < gzipMinSize {
+		return plain, nil
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return plain, nil
+	}
+	if _, err := zw.Write(plain); err != nil {
+		zw.Close()
+		return plain, nil
+	}
+	if err := zw.Close(); err != nil {
+		return plain, nil
+	}
+	packed := buf.Bytes()
+	if len(packed) >= len(plain) {
+		return plain, nil
+	}
+	return packed, nil
+}
+
+// gzipMinSize is the smallest JSON payload worth compressing. Below this the
+// gzip header and deflate overhead usually cost more than they save.
+const gzipMinSize = 256
+
+func isGzip(b []byte) bool {
+	return len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b
+}
+
 func (t *Transport) SendMulticast(m Message) error {
-	b, err := json.Marshal(m)
+	b, err := marshal(m)
 	if err != nil {
 		return err
 	}
@@ -161,7 +202,7 @@ func sendUnicastBatch(addr string, msgs []Message) error {
 	}
 	defer c.Close()
 	for _, m := range msgs {
-		b, err := json.Marshal(m)
+		b, err := marshal(m)
 		if err != nil {
 			return err
 		}
@@ -195,12 +236,25 @@ func validReplyAddr(replyAddr string, srcIP net.IP) bool {
 	return ip.Equal(srcIP)
 }
 
-// Decode parses a sync channel message from wire bytes.
+// Decode parses a sync channel message from wire bytes, transparently
+// decompressing gzip payloads.
 func Decode(data []byte) (Message, error) { return decode(data) }
 
 func decode(data []byte) (Message, error) {
 	var m Message
-	if err := json.Unmarshal(data, &m); err != nil {
+	raw := data
+	if isGzip(data) {
+		zr, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return m, fmt.Errorf("gzip reader: %w", err)
+		}
+		raw, err = io.ReadAll(io.LimitReader(zr, 1<<20))
+		zr.Close()
+		if err != nil {
+			return m, fmt.Errorf("gzip decode: %w", err)
+		}
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
 		return m, err
 	}
 	if m.Type == "" {
@@ -209,8 +263,9 @@ func decode(data []byte) (Message, error) {
 	return m, nil
 }
 
-// splitEntries targets maxPacket including the digest and chunk metadata.
-// An individual entry is indivisible and may exceed the target.
+// splitEntries targets maxPacket of uncompressed JSON. gzip may shrink the
+// wire payload further, so this bound stays conservative and every chunk fits
+// even when compression is unavailable.
 func splitEntries(entries []registry.Entry) [][]registry.Entry {
 	var chunks [][]registry.Entry
 	var cur []registry.Entry

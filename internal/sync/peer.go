@@ -1,7 +1,6 @@
 package sync
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
@@ -36,7 +35,7 @@ func snapshotRequestTo(conn *net.UDPConn, peer *net.UDPAddr) ([]byte, error) {
 		return nil, err
 	}
 	port := conn.LocalAddr().(*net.UDPAddr).Port
-	return json.Marshal(Message{Type: TypeSnapshotRequest, ReplyAddr: net.JoinHostPort(ip.String(), strconv.Itoa(port))})
+	return marshal(Message{Type: TypeSnapshotRequest, ReplyAddr: net.JoinHostPort(ip.String(), strconv.Itoa(port))})
 }
 
 // StartPeers makes the node exchange registries with peers on other subnets:
@@ -132,7 +131,7 @@ func (n *Node) sendPeers(m Message) {
 	if conn == nil {
 		return
 	}
-	b, err := json.Marshal(m)
+	b, err := marshal(m)
 	if err != nil {
 		return
 	}
