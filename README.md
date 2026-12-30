@@ -226,7 +226,10 @@ make build          # 当前平台 -> bin/<os>-<arch>/
 make build-all      # darwin(arm64)、linux(amd64/arm64)、windows(amd64)
 make cross-check    # 三平台编译检查
 make test           # 单元与集成测试
+make e2e-systemdns  # --system-dns 端到端（仅 Linux，需 root、systemd、Docker、dnsutils）
 ```
+
+端到端脚本会临时安装 `mdnsd` systemd 服务并改写 `/etc/resolv.conf`（退出时恢复），请只在一次性测试机或 CI 上运行。
 
 `mdnsd --version` / `mdns-cli --version` 显示版本：`make` 构建取自 `git describe`，Release 取自标签。
 
@@ -268,6 +271,7 @@ internal/netutil/  socket 复用与组播出口（按 OS 分文件）
 internal/service/  系统服务安装（按 OS 分文件）
 internal/version/  版本号
 internal/testnet/  测试用网卡与网络命名空间
+scripts/e2e-systemdns.sh  --system-dns 端到端测试（Linux + systemd + Docker）
 docs/design.md   协议与记录格式
 ```
 

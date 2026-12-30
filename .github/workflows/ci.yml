@@ -30,6 +30,19 @@ jobs:
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build ./...
           done
 
+  systemdns-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install dnsutils
+        run: sudo apt-get update && sudo apt-get install -y dnsutils
+      - name: Run --system-dns end-to-end checks
+        run: sudo env "PATH=$PATH" bash scripts/e2e-systemdns.sh
+
   test:
     strategy:
       fail-fast: false

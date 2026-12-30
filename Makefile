@@ -6,7 +6,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null)
 LDFLAGS := -X github.com/wjzhangq/mdns/internal/version.Version=$(VERSION)
 export CGO_ENABLED := 0
 
-.PHONY: build build-all test vet cross-check clean
+.PHONY: build build-all test vet cross-check clean e2e-systemdns
 
 build:
 	@mkdir -p $(OUT)
@@ -32,6 +32,10 @@ test:
 
 vet:
 	CGO_ENABLED=0 go vet ./...
+
+# Linux only: needs root, systemd and Docker (uses --system-dns on port 53).
+e2e-systemdns:
+	sudo env "PATH=$$PATH" bash scripts/e2e-systemdns.sh
 
 clean:
 	rm -rf bin
