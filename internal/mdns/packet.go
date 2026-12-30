@@ -111,6 +111,12 @@ func decodeName(msg []byte, off int) (string, int, error) {
 	return cleanName(strings.Join(labels, ".")), end, nil
 }
 
+// isResponse reads the QR bit without decoding the message. A packet too short
+// for a header counts as a response; Unmarshal rejects it anyway.
+func isResponse(pkt []byte) bool {
+	return len(pkt) < 12 || pkt[2]&0x80 != 0
+}
+
 // Marshal encodes the message into DNS wire format (uncompressed).
 func (m *Message) Marshal() ([]byte, error) {
 	buf := make([]byte, 12, 512)
