@@ -67,8 +67,8 @@ type Config struct {
 	// ProxyPublish (consume only) publishes peer-learned hosts that are off
 	// every local subnet as mDNS records on this link.
 	ProxyPublish bool
-	// Docker serves DNS to containers on the docker0 address (Linux only).
-	Docker bool
+	// SystemDNS serves host and container DNS on loopback/docker bridge (Linux only).
+	SystemDNS bool
 }
 
 // Ports returns the configured ports in declaration order.
@@ -107,7 +107,7 @@ both:
   --iface NAME             interface, repeatable or comma separated (default: auto)
   --ip ADDR                publish only this address, repeatable
   --peer HOST[:PORT]       exchange registries with a serve node on another subnet, repeatable
-  --docker                 serve DNS to containers on docker0 (Linux)
+  --system-dns             serve DNS on loopback and docker0 (Linux, no resolver changes)
   --sync-interval DURATION announce interval (default 30s)
   --state-dir DIR          where the node ID is stored
   --log-file FILE          also write the log to this file
@@ -160,7 +160,10 @@ func ParseArgs(args []string) (Config, error) {
 			continue
 		}
 		if key == "docker" {
-			cfg.Docker = true
+			return cfg, errors.New("--docker removed; use --system-dns for the shared DNS listener")
+		}
+		if key == "system-dns" {
+			cfg.SystemDNS = true
 			continue
 		}
 		val := ""
@@ -377,8 +380,8 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
-	if c.Docker && runtime.GOOS != "linux" {
-		return fmt.Errorf("--docker is only supported on Linux (Docker Desktop runs containers in a VM without a docker0 interface on this host)")
+	if c.SystemDNS && runtime.GOOS != "linux" {
+		return fmt.Errorf("--system-dns is only supported on Linux")
 	}
 	if c.Mode == ModeConsumer {
 		if c.Hostname != "" || c.Name != "" || c.Domain != "" || len(c.Services) > 0 {

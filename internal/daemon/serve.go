@@ -77,12 +77,12 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 	}
 	logf("service mode: %s.local (os=%s, services=%d) on %s", entry.Hostname, entry.OSHostname, len(entry.Services), ifaceNames(ifaces))
 	started := entry.StartedAt
-	dns := d.startDockerDNS()
+	dns := d.startSystemDNS()
 	if dns != nil {
 		defer dns.Close()
 	}
 	st := d.startStatus(func() status.Info {
-		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers, DockerDNS: dockerDNSStatus(dns)}
+		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers, SystemDNS: systemDNSStatus(dns)}
 	})
 	if st != nil {
 		defer st.Close()

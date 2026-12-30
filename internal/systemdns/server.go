@@ -1,11 +1,5 @@
-// Package dockerdns answers unicast DNS for Docker containers on this host.
-//
-// Containers cannot use the host's mDNS resolution: multicast stays on the
-// Docker bridge and most images ship no mDNS resolver. The server listens only
-// on the docker0 address, answers <host>.local from the registry and forwards
-// every other name to the host's own nameservers. It never changes how the host
-// itself resolves names.
-package dockerdns
+// Package systemdns serves registry names and forwards ordinary DNS queries.
+package systemdns
 
 import (
 	"context"
@@ -15,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 )
@@ -44,6 +39,8 @@ type Config struct {
 	port         int
 	upstreamPort int
 	resolvConf   string
+	role         string
+	shared       *upstream
 	bridgeAddr   func() (netip.Addr, error)
 	subnets      func() []netip.Prefix
 }
@@ -88,11 +85,14 @@ func Start(cfg Config) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:      cfg,
-		upstream: &upstream{path: cfg.resolvConf, port: cfg.upstreamPort},
+		upstream: cfg.shared,
 		forwards: make(chan struct{}, maxForwards),
 		tcpConns: make(chan struct{}, maxTCPConns),
 		cancel:   cancel,
 		done:     make(chan struct{}),
+	}
+	if s.upstream == nil {
+		s.upstream = newUpstream(cfg)
 	}
 	go s.run(ctx)
 	return s
@@ -155,9 +155,9 @@ func (s *Server) setState(l *listener, err error) {
 	switch {
 	case !changed:
 	case listen != "":
-		s.cfg.Logf("docker dns: listening on %s; use it with `docker run --dns %s` or {\"dns\": [\"%s\"]} in %s", listen, l.addr, l.addr, DaemonConfigPath)
+		s.cfg.Logf("system dns (%s): listening on %s", s.cfg.role, listen)
 	default:
-		s.cfg.Logf("warning: docker dns: %s; retrying", msg)
+		s.cfg.Logf("warning: system dns (%s): %s; retrying", s.cfg.role, msg)
 	}
 }
 
@@ -373,3 +373,48 @@ func writeTCP(w io.Writer, msg []byte) error {
 	_, err := w.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(msg))), msg...))
 	return err
 }
+
+type Pair struct{ Host, Bridge *Server }
+
+func hostConfig(cfg Config) Config {
+	cfg.role = "host"
+	cfg.bridgeAddr = func() (netip.Addr, error) { return netip.MustParseAddr("127.0.0.1"), nil }
+	cfg.subnets = func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")} }
+	return cfg
+}
+func newUpstream(cfg Config) *upstream {
+	path := cfg.resolvConf
+	if path == "" {
+		path = "/etc/resolv.conf"
+	}
+	port := cfg.upstreamPort
+	if port == 0 {
+		port = dnsPort
+	}
+	b, err := os.ReadFile(path)
+	servers := parseResolvConf(string(b))
+	if cfg.Logf != nil && err != nil {
+		cfg.Logf("system dns: no upstream servers in %s: %v", path, err)
+	}
+	return &upstream{servers: servers, port: port}
+}
+func StartPair(cfg Config) *Pair {
+	cfg.role = "bridge"
+	cfg.shared = newUpstream(cfg)
+	cfg.shared.excluded = func(a netip.Addr) bool { return a == netip.MustParseAddr("127.0.0.1") }
+	bridgeServer := Start(cfg)
+	host := hostConfig(cfg)
+	host.shared = &upstream{port: cfg.shared.port, servers: cfg.shared.servers, excluded: func(a netip.Addr) bool {
+		if a == netip.MustParseAddr("127.0.0.1") {
+			return true
+		}
+		if !a.Is4() || a.IsLoopback() {
+			return false
+		}
+		listen, _ := bridgeServer.Status()
+		bridge, _ := netip.ParseAddrPort(listen)
+		return a == bridge.Addr()
+	}}
+	return &Pair{Host: Start(host), Bridge: bridgeServer}
+}
+func (p *Pair) Close() { p.Host.Close(); p.Bridge.Close() }

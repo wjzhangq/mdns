@@ -1,4 +1,4 @@
-package dockerdns
+package systemdns
 
 import (
 	"bytes"
@@ -7,10 +7,8 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -21,35 +19,21 @@ const (
 	// nextServerDelay is how long a silent nameserver delays trying the next.
 	nextServerDelay = time.Second
 	maxServers      = 3 // as in glibc
-	resolvReload    = 2 * time.Second
 )
 
 // upstream forwards queries to the nameservers of the host's resolv.conf.
 type upstream struct {
-	path string
-	port int
-
-	mu      sync.Mutex
-	servers []netip.Addr
-	loaded  time.Time
+	excluded func(netip.Addr) bool
+	port     int
+	servers  []netip.Addr
 }
 
 // nameservers returns the configured servers except self, which would make the
 // server forward to itself.
 func (u *upstream) nameservers(self netip.Addr) []netip.Addr {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if time.Since(u.loaded) >= resolvReload {
-		// Keep the previous list if the file is briefly missing while a
-		// network manager replaces it.
-		if b, err := os.ReadFile(u.path); err == nil {
-			u.servers = parseResolvConf(string(b))
-		}
-		u.loaded = time.Now()
-	}
 	var out []netip.Addr
 	for _, a := range u.servers {
-		if a != self && len(out) < maxServers {
+		if a != self && (u.excluded == nil || !u.excluded(a)) && len(out) < maxServers {
 			out = append(out, a)
 		}
 	}
@@ -78,7 +62,6 @@ func (u *upstream) exchange(ctx context.Context, query []byte, self netip.Addr, 
 	servers := u.nameservers(self)
 	qctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
-
 	results := make(chan []byte, len(servers))
 	delay := time.NewTimer(0)
 	defer delay.Stop()
@@ -127,7 +110,6 @@ func attempt(ctx context.Context, addr string, query []byte, tcp bool) []byte {
 	}
 	defer c.Close()
 	defer context.AfterFunc(ctx, func() { c.Close() })()
-
 	// Some container resolvers use predictable IDs; pick our own.
 	out := append([]byte(nil), query...)
 	if _, err := rand.Read(out[:2]); err != nil {

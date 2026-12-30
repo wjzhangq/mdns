@@ -212,8 +212,8 @@ func describeStatus(info status.Info) string {
 	if len(info.Proxied) > 0 {
 		s += fmt.Sprintf(", proxying %d host(s)", len(info.Proxied))
 	}
-	if info.DockerDNS != nil {
-		s += ", " + info.DockerDNS.String()
+	if info.SystemDNS != nil {
+		s += ", " + info.SystemDNS.String()
 	}
 	return s + ")"
 }

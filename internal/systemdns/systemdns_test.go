@@ -1,4 +1,4 @@
-package dockerdns
+package systemdns
 
 import (
 	"bytes"
@@ -475,26 +475,27 @@ func TestIsContainerBridge(t *testing.T) {
 	}
 }
 
-func TestConfigHints(t *testing.T) {
-	const ip = "172.17.0.1"
-	cases := []struct {
-		name, json, bridge string
-		serving            bool
-		want               string
-	}{
-		{"no docker", "", "", false, ""},
-		{"unused", "", ip, false, ""},
-		{"not configured", `{"dns":["1.1.1.1"]}`, ip, true, `set {"dns": ["172.17.0.1"]}`},
-		{"no daemon.json", "", ip, true, `set {"dns": ["172.17.0.1"]}`},
-		{"good", `{"dns":["172.17.0.1"]}`, ip, true, ""},
-		{"mixed", `{"dns":["172.17.0.1","1.1.1.1"]}`, ip, true, "keep only 172.17.0.1"},
-		{"outage", `{"dns":["172.17.0.1"]}`, ip, false, "lose all DNS"},
-		{"broken", `{`, ip, true, "not valid JSON"},
+func TestPinnedUpstream(t *testing.T) {
+	path := writeResolv(t, "192.0.2.1")
+	cfg := testConfig(t)
+	cfg.resolvConf = path
+	u := newUpstream(cfg)
+	if err := os.WriteFile(path, []byte("nameserver 127.0.0.1\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range cases {
-		got := strings.Join(ConfigHints([]byte(c.json), c.bridge, c.serving), "\n")
-		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
-			t.Errorf("%s: %q", c.name, got)
+	if got := u.nameservers(loopback); len(got) != 1 || got[0].String() != "192.0.2.1" {
+		t.Fatal(got)
+	}
+}
+func TestHostListener(t *testing.T) {
+	s, addr := startServer(t, hostConfig(testConfig(t)))
+	if s.sourceAllowed(netip.MustParseAddr("192.0.2.1")) {
+		t.Fatal("LAN allowed")
+	}
+	for _, network := range []string{"tcp", "udp"} {
+		r, err := ask(t, network, addr, query(1, "dev-01.local", mdns.TypeA), time.Second)
+		if err != nil || len(answers(t, r)) != 2 {
+			t.Fatal(err)
 		}
 	}
 }

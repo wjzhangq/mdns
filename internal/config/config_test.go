@@ -109,8 +109,8 @@ func TestParsePeers(t *testing.T) {
 	}
 }
 
-func TestParseDocker(t *testing.T) {
-	for _, args := range [][]string{{"serve", "--host", "h", "--docker", "--service", "22"}, {"consume", "--docker"}} {
+func TestParseSystemDNS(t *testing.T) {
+	for _, args := range [][]string{{"serve", "--host", "h", "--system-dns", "--service", "22"}, {"consume", "--system-dns"}} {
 		cfg, err := ParseArgs(args)
 		if runtime.GOOS != "linux" {
 			if err == nil {
@@ -118,12 +118,12 @@ func TestParseDocker(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || !cfg.Docker {
-			t.Errorf("%v: docker=%v err=%v", args, cfg.Docker, err)
+		if err != nil || !cfg.SystemDNS {
+			t.Errorf("%v: docker=%v err=%v", args, cfg.SystemDNS, err)
 		}
 	}
-	if cfg, err := ParseArgs([]string{"consume"}); err != nil || cfg.Docker {
-		t.Errorf("docker mode must be off by default: %v %v", cfg.Docker, err)
+	if cfg, err := ParseArgs([]string{"consume"}); err != nil || cfg.SystemDNS {
+		t.Errorf("system DNS mode must be off by default: %v %v", cfg.SystemDNS, err)
 	}
 }
 
@@ -262,5 +262,11 @@ func TestParseFlagValueDoesNotSwallowOptions(t *testing.T) {
 	}
 	if cfg, err := ParseArgs([]string{"serve", "--host", "h", "--name=--help"}); err != nil || cfg.Name != "--help" {
 		t.Errorf("explicit literal flag value: %q, %v", cfg.Name, err)
+	}
+}
+
+func TestRemovedDocker(t *testing.T) {
+	if _, err := ParseArgs([]string{"consume", "--docker"}); err == nil || !strings.Contains(err.Error(), "--system-dns") {
+		t.Fatal(err)
 	}
 }

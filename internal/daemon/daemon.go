@@ -5,11 +5,11 @@ import (
 	"time"
 
 	"github.com/wjzhangq/mdns/internal/config"
-	"github.com/wjzhangq/mdns/internal/dockerdns"
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/registry"
 	"github.com/wjzhangq/mdns/internal/status"
 	peersync "github.com/wjzhangq/mdns/internal/sync"
+	"github.com/wjzhangq/mdns/internal/systemdns"
 )
 
 // runner holds what both modes share.
@@ -67,23 +67,24 @@ func (d *runner) newNode(respond bool) *peersync.Node {
 	})
 }
 
-// startDockerDNS serves DNS to containers when --docker is set, else returns nil.
-func (d *runner) startDockerDNS() *dockerdns.Server {
-	if !d.cfg.Docker {
+// startSystemDNS serves DNS locally when --system-dns is set, else returns nil.
+func (d *runner) startSystemDNS() *systemdns.Pair {
+	if !d.cfg.SystemDNS {
 		return nil
 	}
-	return dockerdns.Start(dockerdns.Config{
+	return systemdns.StartPair(systemdns.Config{
 		Lookup: func(host string) ([]net.IP, bool) { return d.reg.Lookup(host, time.Now()) },
 		Logf:   d.logf,
 	})
 }
 
-func dockerDNSStatus(s *dockerdns.Server) *status.DockerDNS {
+func systemDNSStatus(s *systemdns.Pair) *status.SystemDNS {
 	if s == nil {
 		return nil
 	}
-	listen, errMsg := s.Status()
-	return &status.DockerDNS{Listen: listen, Error: errMsg}
+	listen, errMsg := s.Host.Status()
+	bridge, bridgeErr := s.Bridge.Status()
+	return &status.SystemDNS{Listen: listen, Error: errMsg, Bridge: bridge, BridgeError: bridgeErr}
 }
 
 // startStatus serves the loopback status endpoint on the sync port (TCP). A

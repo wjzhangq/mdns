@@ -1,4 +1,4 @@
-package dockerdns
+package systemdns
 
 import (
 	"encoding/binary"

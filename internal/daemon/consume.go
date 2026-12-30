@@ -48,9 +48,9 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 		close(proxyDone)
 	}
 
-	dns := d.startDockerDNS()
+	dns := d.startSystemDNS()
 	st := d.startStatus(func() status.Info {
-		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers, DockerDNS: dockerDNSStatus(dns)}
+		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers, SystemDNS: systemDNSStatus(dns)}
 		if proxyPub != nil {
 			info.Proxied = proxyPub.Hostnames()
 		}

@@ -1,7 +1,6 @@
-package dockerdns
+package systemdns
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -13,8 +12,6 @@ import (
 const (
 	bridgeName = "docker0"
 	sysNet     = "/sys/class/net"
-	// DaemonConfigPath is where Docker reads its default container DNS.
-	DaemonConfigPath = "/etc/docker/daemon.json"
 )
 
 // BridgeAddr returns the IPv4 address of docker0, which containers on every
@@ -79,34 +76,4 @@ func ipv4Prefixes(ifc *net.Interface) []netip.Prefix {
 		}
 	}
 	return out
-}
-
-// ConfigHints compares Docker's daemon.json with what mdnsd serves. bridge is
-// the docker0 address ("" without Docker) and serving tells whether mdnsd
-// currently answers there.
-func ConfigHints(daemonJSON []byte, bridge string, serving bool) []string {
-	if bridge == "" {
-		return nil
-	}
-	var cfg struct {
-		DNS []string `json:"dns"`
-	}
-	if len(daemonJSON) > 0 {
-		if err := json.Unmarshal(daemonJSON, &cfg); err != nil {
-			return []string{fmt.Sprintf("%s is not valid JSON: %v", DaemonConfigPath, err)}
-		}
-	}
-	configured := false
-	for _, d := range cfg.DNS {
-		configured = configured || d == bridge
-	}
-	switch {
-	case configured && !serving:
-		return []string{fmt.Sprintf("%s sends container DNS to %s, but mdnsd is not serving there: containers lose all DNS unless another server listens on it (start mdnsd with --docker)", DaemonConfigPath, bridge)}
-	case configured && len(cfg.DNS) > 1:
-		return []string{fmt.Sprintf("%s lists other DNS servers besides %s: some images query all of them at once, so .local lookups fail at random; keep only %s", DaemonConfigPath, bridge, bridge)}
-	case !configured && serving:
-		return []string{fmt.Sprintf("containers do not use it by default: set {\"dns\": [\"%s\"]} in %s and restart Docker, or pass --dns %s per container", bridge, DaemonConfigPath, bridge)}
-	}
-	return nil
 }

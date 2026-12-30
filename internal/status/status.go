@@ -22,25 +22,30 @@ type Info struct {
 	Conflicts []string  `json:"conflicts,omitempty"`
 	Peers     []string  `json:"peers,omitempty"`
 	Proxied   []string  `json:"proxied,omitempty"`
-	// DockerDNS is set when the daemon runs with --docker.
-	DockerDNS *DockerDNS `json:"docker_dns,omitempty"`
+	// SystemDNS is set when the daemon runs with --system-dns.
+	SystemDNS *SystemDNS `json:"system_dns,omitempty"`
 }
 
-// DockerDNS reports the DNS server for containers: the address it serves, or
+// SystemDNS reports the DNS server for host and containers: the address it serves, or
 // why it is not serving.
-type DockerDNS struct {
-	Listen string `json:"listen,omitempty"`
-	Error  string `json:"error,omitempty"`
+type SystemDNS struct {
+	Bridge      string `json:"bridge,omitempty"`
+	BridgeError string `json:"bridge_error,omitempty"`
+	Listen      string `json:"listen,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
-func (d DockerDNS) String() string {
+func (d SystemDNS) String() string {
 	if d.Listen != "" {
-		return "docker dns on " + d.Listen
+		if d.Bridge != "" {
+			return "system dns on " + d.Listen + " and " + d.Bridge
+		}
+		return "system dns on " + d.Listen + "; bridge unavailable: " + d.BridgeError
 	}
 	if d.Error != "" {
-		return "docker dns unavailable: " + d.Error
+		return "system dns unavailable: " + d.Error
 	}
-	return "docker dns starting"
+	return "system dns starting"
 }
 
 // Server answers each TCP connection on 127.0.0.1 with one JSON line.
