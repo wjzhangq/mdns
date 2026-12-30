@@ -107,7 +107,9 @@ both:
   --iface NAME             interface, repeatable or comma separated (default: auto)
   --ip ADDR                publish only this address, repeatable
   --peer HOST[:PORT]       exchange registries with a serve node on another subnet, repeatable
-  --system-dns             serve DNS on loopback and docker0 (Linux, no resolver changes)
+  --system-dns             serve DNS on 127.0.0.1:53 and docker0:53 (Linux, no resolver changes);
+                           needs CAP_NET_BIND_SERVICE, not root: use 'service install' or
+                           setcap; containers use docker run --dns <docker0 IPv4, logged>
   --sync-interval DURATION announce interval (default 30s)
   --state-dir DIR          where the node ID is stored
   --log-file FILE          also write the log to this file

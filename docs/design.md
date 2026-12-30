@@ -183,6 +183,29 @@ on docker0 when available. Only loopback sources use the first listener;
 the second accepts container bridge subnets. The status endpoint reports both.
 No resolver, firewall or Docker settings are changed. Docker inheritance is unverified.
 
+- Root is not needed, only `CAP_NET_BIND_SERVICE` for port 53. The Linux
+  systemd unit runs every mode as `DynamicUser=yes` with
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE`, a bounding set of that one
+  capability and `NoNewPrivileges=yes`; mDNS (5353) and sync (5354) never
+  needed root. `StateDirectory=mdnsd` moves to `/var/lib/private/mdnsd` and is
+  chowned by systemd, so the node ID survives. The sandbox makes everything
+  else read-only, so `--log-file` or `--state-dir` keeps the unit running as
+  root, and `service install` refuses a binary under `/tmp` or `/var/tmp`,
+  which the unit's private `/tmp` hides. A binary that also carries `setcap`
+  file capabilities still binds :53 under the sandbox. Foreground runs use
+  `setcap cap_net_bind_service=+ep <exe>`, which a new binary drops.
+- A bind that fails with `EACCES` is reported in the log and status as
+  `permission denied binding port 53; grant once: sudo setcap
+  cap_net_bind_service=+ep <exe>, or use 'mdnsd service install'`, with
+  `<exe>` from `os.Executable()`. Like any bind failure it is retried every 2s.
+- `docker run --dns` takes only an IP and containers always query port 53. The
+  IP is the first IPv4 address of docker0 (`BridgeAddr`, default `172.17.0.1`,
+  set by `bip` in `daemon.json`). It is polled every 2s and rebound on change.
+  Each time the bridge listener comes up it logs
+  `system dns (bridge): listening on <ip>:53; containers: docker run --dns <ip>`.
+  Containers on user-defined bridges reach it too, through Docker's embedded
+  DNS at 127.0.0.11, which forwards to the `--dns` server.
+
 - `<host>.local` is answered from the registry by hostname only, with TTL 10s.
   Known hosts get an immediate empty NOERROR for AAAA and other types, because
   resolvers that wait for both A and AAAA would otherwise stall. Unknown
