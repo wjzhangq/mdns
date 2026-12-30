@@ -12,7 +12,23 @@ import (
 // ListenGroup joins the multicast group addr on iface. The socket also receives
 // unicast sent to the port.
 func ListenGroup(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, error) {
-	return net.ListenMulticastUDP("udp4", iface, addr)
+	conn, err := net.ListenMulticastUDP("udp4", iface, addr)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := conn.SyscallConn()
+	if err == nil {
+		var serr error
+		err = raw.Control(func(fd uintptr) { serr = onlyJoinedGroups(int(fd)) })
+		if err == nil {
+			err = serr
+		}
+	}
+	if err != nil {
+		conn.Close()
+		return nil, os.NewSyscallError("setsockopt", err)
+	}
+	return conn, nil
 }
 
 // RejoinGroup restores the membership of a socket from ListenGroup or
@@ -49,6 +65,9 @@ func ListenGroupOnly(iface *net.Interface, addr *net.UDPAddr) (*net.UDPConn, err
 	f := os.NewFile(uintptr(fd), "multicast")
 	defer f.Close()
 	if err := setGroupReuse(fd); err != nil {
+		return nil, os.NewSyscallError("setsockopt", err)
+	}
+	if err := onlyJoinedGroups(fd); err != nil {
 		return nil, os.NewSyscallError("setsockopt", err)
 	}
 	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Port: addr.Port, Addr: [4]byte(group)}); err != nil {

@@ -56,3 +56,62 @@ func TestMulticastSurvivesAddressChange(t *testing.T) {
 	ip("addr", "add", "198.51.100.1/24", "dev", "lo")
 	expectSource("198.51.100.1")
 }
+
+// TestGroupSocketHearsOnlyItsInterface checks that a socket joined on one
+// interface does not also read group traffic arriving on another.
+func TestGroupSocketHearsOnlyItsInterface(t *testing.T) {
+	if !testnet.InNamespace(t) {
+		return
+	}
+	testnet.IP(t, "link", "set", "lo", "up")
+	a := testnet.AddLink(t, "ta", "192.0.2.1/24")
+	b := testnet.AddLink(t, "tb", "198.51.100.1/24")
+	group := &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 15472}
+	for name, listen := range map[string]func(*net.Interface, *net.UDPAddr) (*net.UDPConn, error){
+		"ListenGroup": ListenGroup, "ListenGroupOnly": ListenGroupOnly,
+	} {
+		t.Run(name, func(t *testing.T) {
+			recv, err := listen(&a, group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer recv.Close()
+			// As in the daemon, another socket is a member on the other link.
+			other, err := listen(&b, group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			sendOn := func(iface *net.Interface, payload string) {
+				t.Helper()
+				send, err := net.ListenUDP("udp4", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer send.Close()
+				if err := SetMulticastInterface(send, iface); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := send.WriteToUDP([]byte(payload), group); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sendOn(&b, "other")
+			sendOn(&a, "own")
+			buf := make([]byte, 16)
+			for {
+				_ = recv.SetReadDeadline(time.Now().Add(2 * time.Second))
+				n, _, err := recv.ReadFromUDP(buf)
+				if err != nil {
+					t.Fatalf("own interface not heard: %v", err)
+				}
+				switch string(buf[:n]) {
+				case "other":
+					t.Fatal("heard a packet that arrived on another interface")
+				case "own":
+					return
+				}
+			}
+		})
+	}
+}
