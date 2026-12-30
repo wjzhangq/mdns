@@ -1,7 +1,7 @@
 # Design: mdns
 
-Companion to `plan.md`. This document records the protocol details and where
-platform-specific code lives.
+This document records the protocol details and where platform-specific code
+lives. See `README.md` for the overview and design rationale.
 
 ## Processes
 
