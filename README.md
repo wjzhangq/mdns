@@ -66,7 +66,7 @@ mdnsd service uninstall
 
 | 平台 | `status` / `restart` | 日志 |
 |---|---|---|
-| Linux（以 `DynamicUser` 非 root 用户运行） | `systemctl status` / `systemctl restart` | journald（`journalctl -u mdnsd.service`） |
+| Linux（以 `DynamicUser` 非 root 用户运行，带 `--log-file` / `--state-dir` 时以 root 运行） | `systemctl status` / `systemctl restart` | journald（`journalctl -u mdnsd.service`） |
 | macOS | `launchctl print` / `launchctl kickstart -k` | `~/Library/Logs/mdnsd.log`（旧版 `/tmp/mdnsd.*.log` 兜底） |
 | Windows | `schtasks /Query` / `/End` + `/Run` | `%ProgramData%\mdnsd\mdnsd.log`（安装时自动加 `--log-file`） |
 
@@ -144,7 +144,7 @@ mdns-cli doctor                        # --iface 可指定检查的网卡
 
 不需要以 root 运行，只需要绑定 53 端口的 `CAP_NET_BIND_SERVICE` 能力。两种启动方式：
 
-1. **推荐：`sudo mdnsd service install -- serve --system-dns`**（或 `consume`）。安装本身要 sudo（写入 `/etc/systemd/system`），但生成的 systemd 单元以 `DynamicUser=yes` 的临时非 root 用户运行，只保留 `CAP_NET_BIND_SERVICE`，并设置 `NoNewPrivileges=yes`。节点 ID 仍保存在 `StateDirectory`（systemd 自动迁到 `/var/lib/private/mdnsd` 并修正属主）。日志默认进 journald；自定义 `--log-file` 必须是该用户可写的路径。
+1. **推荐：`sudo mdnsd service install -- serve --system-dns`**（或 `consume`）。安装本身要 sudo（写入 `/etc/systemd/system`），但生成的 systemd 单元以 `DynamicUser=yes` 的临时非 root 用户运行，只保留 `CAP_NET_BIND_SERVICE`，并设置 `NoNewPrivileges=yes`。节点 ID 仍保存在 `StateDirectory`（systemd 自动迁到 `/var/lib/private/mdnsd` 并修正属主）。日志进 journald。该沙箱下除状态目录外文件系统只读，因此带 `--log-file` 或 `--state-dir` 安装时单元仍以 root 运行（与旧版相同）；二进制也不能放在 `/tmp`、`/var/tmp`（服务有私有 `/tmp`，安装时会报错）。
 2. **前台运行**：先执行一次 `sudo setcap cap_net_bind_service=+ep "$(command -v mdnsd)"`，之后普通用户直接运行 `mdnsd serve --system-dns`。替换或升级二进制后 setcap 会失效，需要重新执行。未授权时不会退出：日志和 `mdnsd service status` 会给出 `permission denied binding port 53; grant once: sudo setcap ...` 提示，并每 2 秒重试。
 
 容器使用 `--dns` 指向 docker0 的 IPv4 地址：

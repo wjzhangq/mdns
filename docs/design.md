@@ -188,8 +188,11 @@ No resolver, firewall or Docker settings are changed. Docker inheritance is unve
   `AmbientCapabilities=CAP_NET_BIND_SERVICE`, a bounding set of that one
   capability and `NoNewPrivileges=yes`; mDNS (5353) and sync (5354) never
   needed root. `StateDirectory=mdnsd` moves to `/var/lib/private/mdnsd` and is
-  chowned by systemd, so the node ID survives. A custom `--log-file` must be
-  writable by the dynamic user. Foreground runs use
+  chowned by systemd, so the node ID survives. The sandbox makes everything
+  else read-only, so `--log-file` or `--state-dir` keeps the unit running as
+  root, and `service install` refuses a binary under `/tmp` or `/var/tmp`,
+  which the unit's private `/tmp` hides. A binary that also carries `setcap`
+  file capabilities still binds :53 under the sandbox. Foreground runs use
   `setcap cap_net_bind_service=+ep <exe>`, which a new binary drops.
 - A bind that fails with `EACCES` is reported in the log and status as
   `permission denied binding port 53; grant once: sudo setcap

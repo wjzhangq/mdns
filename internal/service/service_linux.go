@@ -20,7 +20,11 @@ func Install(exe string, args []string) (string, error) {
 		quoted[i] = systemdArg(a)
 	}
 	execStart := strings.Join(quoted, " ")
-	if err := writeFile(unitPath, []byte(unitFile(execStart))); err != nil {
+	rootless := runsRootless(args)
+	if rootless && (strings.HasPrefix(exe, "/tmp/") || strings.HasPrefix(exe, "/var/tmp/")) {
+		return "", fmt.Errorf("the service gets a private /tmp and cannot run %s; move mdnsd to e.g. /usr/local/bin first", exe)
+	}
+	if err := writeFile(unitPath, []byte(unitFile(execStart, rootless))); err != nil {
 		return "", err
 	}
 	// enable --now would leave a running service on its previous arguments.
@@ -32,11 +36,28 @@ func Install(exe string, args []string) (string, error) {
 	return unitPath, nil
 }
 
+// runsRootless reports whether the unit can use DynamicUser. Its sandbox makes
+// everything but StateDirectory read-only, so a custom --log-file or
+// --state-dir keeps the service running as root.
+func runsRootless(args []string) bool {
+	_, logFile := flagValue(args, "log-file")
+	_, stateDir := flagValue(args, "state-dir")
+	return !logFile && !stateDir
+}
+
 // unitFile renders the systemd unit. System services have no $HOME, so
-// StateDirectory gives the node ID a place that survives restarts. The daemon
-// runs as a transient user and keeps only the capability to bind port 53 for
-// --system-dns; a custom --log-file must be writable by that user.
-func unitFile(execStart string) string {
+// StateDirectory gives the node ID a place that survives restarts. A rootless
+// unit runs as a transient user and keeps only the capability to bind port 53
+// for --system-dns.
+func unitFile(execStart string, rootless bool) string {
+	sandbox := ""
+	if rootless {
+		sandbox = `DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+`
+	}
 	return fmt.Sprintf(`[Unit]
 Description=mdnsd - LAN hostname registration daemon
 After=network-online.target
@@ -46,16 +67,12 @@ Wants=network-online.target
 ExecStart=%s
 Restart=always
 RestartSec=3
-DynamicUser=yes
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-NoNewPrivileges=yes
-StateDirectory=mdnsd
+%sStateDirectory=mdnsd
 StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target
-`, execStart)
+`, execStart, sandbox)
 }
 
 // Status returns `systemctl status` output. An inactive unit is not an error.
