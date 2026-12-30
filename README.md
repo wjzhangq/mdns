@@ -72,6 +72,8 @@ mdnsd service uninstall
 
 重复执行 `service install` 会用新参数重启服务。
 
+Linux 上的非 root 服务用户与安装者无关，只按“其他用户”的权限访问二进制：二进制本身和它所在的每一级目录都要有 o+x。不满足时（例如 `go install` 装到 0750 的 home 下的 `~/go/bin/mdnsd`，或 `/root` 下），`service install` 会报错并指出是哪个路径，请先把二进制移到 `/usr/local/bin` 等位置。
+
 `--log-file <path>` 让日志同时写入文件（超过 10MB 轮转为 `.1`）。
 
 ### 客户端与简单服务发现
@@ -144,8 +146,9 @@ mdns-cli doctor                        # --iface 可指定检查的网卡
 
 不需要以 root 运行，只需要绑定 53 端口的 `CAP_NET_BIND_SERVICE` 能力。两种启动方式：
 
-1. **推荐：`sudo mdnsd service install -- serve --system-dns`**（或 `consume`）。安装本身要 sudo（写入 `/etc/systemd/system`），但生成的 systemd 单元以 `DynamicUser=yes` 的临时非 root 用户运行，只保留 `CAP_NET_BIND_SERVICE`，并设置 `NoNewPrivileges=yes`。节点 ID 仍保存在 `StateDirectory`（systemd 自动迁到 `/var/lib/private/mdnsd` 并修正属主）。日志进 journald。该沙箱下除状态目录外文件系统只读，因此带 `--log-file` 或 `--state-dir` 安装时单元仍以 root 运行（与旧版相同）；二进制也不能放在 `/tmp`、`/var/tmp`（服务有私有 `/tmp`，安装时会报错）。
+1. **推荐：`sudo mdnsd service install -- serve --system-dns`**（或 `consume`）。安装本身要 sudo（写入 `/etc/systemd/system`），但生成的 systemd 单元以 `DynamicUser=yes` 的临时非 root 用户运行，只保留 `CAP_NET_BIND_SERVICE`，并设置 `NoNewPrivileges=yes`（不带 `--system-dns` 的服务不授予任何能力）。节点 ID 仍保存在 `StateDirectory`（systemd 自动迁到 `/var/lib/private/mdnsd` 并修正属主）。日志进 journald。该沙箱下除状态目录外文件系统只读，因此带 `--log-file` 或 `--state-dir` 安装时单元仍以 root 运行（与旧版相同）；二进制也不能放在 `/tmp`、`/var/tmp`（服务有私有 `/tmp`），或其他用户无法执行的路径下（见上文），安装时会报错。
 2. **前台运行**：先执行一次 `sudo setcap cap_net_bind_service=+ep "$(command -v mdnsd)"`，之后普通用户直接运行 `mdnsd serve --system-dns`。替换或升级二进制后 setcap 会失效，需要重新执行。未授权时不会退出：日志和 `mdnsd service status` 会给出 `permission denied binding port 53; grant once: sudo setcap ...` 提示，并每 2 秒重试。
+   **风险**：能力加在文件上，本机任何能执行这个二进制的用户都能用它绑定 1024 以下的任意端口，包括在服务启动前抢先占用 :53，替宿主机和容器应答 `.local` 或转发查询。多用户主机请改用上面的 `service install`；确需 setcap 时，至少限制可执行的用户组，例如 `sudo chown root:mdnsd mdnsd && sudo chmod 750 mdnsd`（这样收紧后的二进制不能再用于 `service install`）。
 
 容器使用 `--dns` 指向 docker0 的 IPv4 地址：
 
