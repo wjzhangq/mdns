@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -280,6 +282,50 @@ func TestPortInUseIsReported(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("port conflict not reported")
+}
+
+func TestPermissionHint(t *testing.T) {
+	want := "permission denied binding port 53; grant once: sudo setcap cap_net_bind_service=+ep /usr/local/bin/mdnsd, or use 'mdnsd service install'"
+	if got := permissionHint(53, "/usr/local/bin/mdnsd"); got != want {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestPermissionDeniedIsReported(t *testing.T) {
+	var logs []string
+	cfg := testConfig(t)
+	cfg.port, cfg.role = 53, "host"
+	cfg.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	s := &Server{cfg: cfg}
+	denied := &net.OpError{Op: "listen", Net: "udp4", Err: os.NewSyscallError("bind", syscall.EACCES)}
+	s.setState(nil, denied)
+	s.setState(nil, denied)
+	_, msg := s.Status()
+	if want := permissionHint(53, executable()); msg != want {
+		t.Fatalf("status error = %q, want %q", msg, want)
+	}
+	if len(logs) != 1 || logs[0] != "warning: system dns (host): "+msg+"; retrying" {
+		t.Fatalf("logs = %q", logs)
+	}
+}
+
+func TestBridgeLogNamesDockerDNS(t *testing.T) {
+	var mu sync.Mutex
+	var logs []string
+	cfg := testConfig(t)
+	cfg.role = "bridge"
+	cfg.Logf = func(f string, a ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		logs = append(logs, fmt.Sprintf(f, a...))
+	}
+	_, addr := startServer(t, cfg)
+	mu.Lock()
+	defer mu.Unlock()
+	want := fmt.Sprintf("system dns (bridge): listening on %s; containers: docker run --dns 127.0.0.1", addr)
+	if len(logs) != 1 || logs[0] != want {
+		t.Fatalf("logs = %q, want %q", logs, want)
+	}
 }
 
 // fakeDNS answers every query on ip:port (UDP and TCP) with rcode and one A

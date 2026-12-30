@@ -33,7 +33,9 @@ func Install(exe string, args []string) (string, error) {
 }
 
 // unitFile renders the systemd unit. System services have no $HOME, so
-// StateDirectory gives the node ID a place that survives restarts.
+// StateDirectory gives the node ID a place that survives restarts. The daemon
+// runs as a transient user and keeps only the capability to bind port 53 for
+// --system-dns; a custom --log-file must be writable by that user.
 func unitFile(execStart string) string {
 	return fmt.Sprintf(`[Unit]
 Description=mdnsd - LAN hostname registration daemon
@@ -44,6 +46,10 @@ Wants=network-online.target
 ExecStart=%s
 Restart=always
 RestartSec=3
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
 StateDirectory=mdnsd
 StateDirectoryMode=0700
 

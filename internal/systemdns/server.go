@@ -145,6 +145,8 @@ func (s *Server) setState(l *listener, err error) {
 	listen, msg := "", ""
 	if l != nil {
 		listen = netip.AddrPortFrom(l.addr, uint16(s.cfg.port)).String()
+	} else if errors.Is(err, os.ErrPermission) {
+		msg = permissionHint(s.cfg.port, executable())
 	} else if err != nil {
 		msg = err.Error()
 	}
@@ -154,11 +156,25 @@ func (s *Server) setState(l *listener, err error) {
 	s.mu.Unlock()
 	switch {
 	case !changed:
+	case listen != "" && s.cfg.role == "bridge":
+		s.cfg.Logf("system dns (%s): listening on %s; containers: docker run --dns %s", s.cfg.role, listen, l.addr)
 	case listen != "":
 		s.cfg.Logf("system dns (%s): listening on %s", s.cfg.role, listen)
 	default:
 		s.cfg.Logf("warning: system dns (%s): %s; retrying", s.cfg.role, msg)
 	}
+}
+
+// permissionHint explains how to let a non-root process bind a port below 1024.
+func permissionHint(port int, exe string) string {
+	return fmt.Sprintf("permission denied binding port %d; grant once: sudo setcap cap_net_bind_service=+ep %s, or use 'mdnsd service install'", port, exe)
+}
+
+func executable() string {
+	if exe, err := os.Executable(); err == nil {
+		return exe
+	}
+	return "$(command -v mdnsd)"
 }
 
 type listener struct {

@@ -66,7 +66,7 @@ mdnsd service uninstall
 
 | 平台 | `status` / `restart` | 日志 |
 |---|---|---|
-| Linux | `systemctl status` / `systemctl restart` | journald（`journalctl -u mdnsd.service`） |
+| Linux（以 `DynamicUser` 非 root 用户运行） | `systemctl status` / `systemctl restart` | journald（`journalctl -u mdnsd.service`） |
 | macOS | `launchctl print` / `launchctl kickstart -k` | `~/Library/Logs/mdnsd.log`（旧版 `/tmp/mdnsd.*.log` 兜底） |
 | Windows | `schtasks /Query` / `/End` + `/Run` | `%ProgramData%\mdnsd\mdnsd.log`（安装时自动加 `--log-file`） |
 
@@ -140,7 +140,26 @@ mdns-cli doctor                        # --iface 可指定检查的网卡
 
 ## 共享 DNS 代理（`--system-dns`，Linux 实验功能）
 
-`sudo mdnsd consume --system-dns` 或 `sudo mdnsd serve --system-dns` 启动 UDP/TCP 53 监听，需要 root 或对应绑定权限。原 `--docker` 参数已移除，已有服务需更新启动参数。
+`mdnsd consume --system-dns` 或 `mdnsd serve --system-dns` 启动 UDP/TCP 53 监听。原 `--docker` 参数已移除，已有服务需更新启动参数。
+
+不需要以 root 运行，只需要绑定 53 端口的 `CAP_NET_BIND_SERVICE` 能力。两种启动方式：
+
+1. **推荐：`sudo mdnsd service install -- serve --system-dns`**（或 `consume`）。安装本身要 sudo（写入 `/etc/systemd/system`），但生成的 systemd 单元以 `DynamicUser=yes` 的临时非 root 用户运行，只保留 `CAP_NET_BIND_SERVICE`，并设置 `NoNewPrivileges=yes`。节点 ID 仍保存在 `StateDirectory`（systemd 自动迁到 `/var/lib/private/mdnsd` 并修正属主）。日志默认进 journald；自定义 `--log-file` 必须是该用户可写的路径。
+2. **前台运行**：先执行一次 `sudo setcap cap_net_bind_service=+ep "$(command -v mdnsd)"`，之后普通用户直接运行 `mdnsd serve --system-dns`。替换或升级二进制后 setcap 会失效，需要重新执行。未授权时不会退出：日志和 `mdnsd service status` 会给出 `permission denied binding port 53; grant once: sudo setcap ...` 提示，并每 2 秒重试。
+
+容器使用 `--dns` 指向 docker0 的 IPv4 地址：
+
+```bash
+docker run --rm --dns 172.17.0.1 alpine nslookup dev-01.local
+```
+
+这个地址取自 docker0 接口：默认是 `172.17.0.1`，随 `/etc/docker/daemon.json` 的 `bip` 变化。mdnsd 每 2 秒检查一次，地址变化时重新监听，并在启动和每次变化时打印要用的值，以日志为准：
+
+```
+system dns (bridge): listening on 172.17.0.1:53; containers: docker run --dns 172.17.0.1
+```
+
+默认 bridge 和自定义 bridge 网络上的容器都能访问该地址；自定义网络中 Docker 内置 DNS（127.0.0.11）会把 `--dns` 作为上游转发过去。
 
 **本阶段只启动代理，不替换系统 DNS**，包括通过 `service install` 启动时。不会修改 Docker、系统解析配置或防火墙。宿主机可用 `dig @127.0.0.1 dev-01.local` 和 `dig @127.0.0.1 example.org` 显式验证。`mdnsd service status` 显示监听情况。
 
