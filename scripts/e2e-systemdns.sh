@@ -131,6 +131,10 @@ done
 log "fake upstream DNS listening on $FAKE_UPSTREAM:53"
 wait_until 5 "fake upstream" bash -c "[[ \"\$(dig +short @$FAKE_UPSTREAM example.test A 2>/dev/null)\" == $EXPECTED_UPSTREAM_IP ]]"
 
+# Pull the test image before /etc/resolv.conf points at the fake upstream,
+# which only resolves example.test and NXDOMAINs everything else.
+docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE" >/dev/null
+
 log "pointing /etc/resolv.conf at the fake upstream"
 cp /etc/resolv.conf "$BACKUP_RESOLV" || fail "backup /etc/resolv.conf"
 {
@@ -217,8 +221,6 @@ for proto in udp tcp; do
 done
 
 log "checking Docker containers"
-docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE" >/dev/null
-
 OUT=$(docker run --rm --dns "$BRIDGE_IP" "$IMAGE" nslookup "$HOST.local" 2>&1) \
   || fail "container lookup of $HOST.local failed: $OUT"
 grep -q "$PUB_IP" <<<"$OUT" || fail "container did not get $PUB_IP: $OUT"
