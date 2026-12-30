@@ -50,7 +50,7 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 
 	dns := d.startSystemDNS()
 	st := d.startStatus(func() status.Info {
-		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers, SystemDNS: systemDNSStatus(dns)}
+		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: reg.Len(), Conflicts: reg.Conflicts(), Peers: cfg.Peers, SystemDNS: systemDNSStatus(dns)}
 		if proxyPub != nil {
 			info.Proxied = proxyPub.Hostnames()
 		}

@@ -506,10 +506,7 @@ func (n *Node) noteOnLink(origin string, srcIP net.IP) {
 }
 
 func (n *Node) forgetOffline() {
-	alive := map[string]bool{}
-	for _, e := range n.Reg.List() {
-		alive[e.Origin] = true
-	}
+	alive := n.Reg.Origins()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for origin := range n.onLink {

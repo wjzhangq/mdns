@@ -328,19 +328,39 @@ func (r *Registry) List() []Entry {
 func (r *Registry) Lookup(host string, now time.Time) ([]net.IP, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var match *Entry
+	var name string
+	var ips []net.IP
+	found := false
 	for _, e := range r.entries {
 		if !strings.EqualFold(e.Hostname, host) || (!e.ExpiresAt.IsZero() && now.After(e.ExpiresAt)) {
 			continue
 		}
-		if match == nil || e.Hostname < match.Hostname {
-			match = &e
+		if !found || e.Hostname < name {
+			name, ips, found = e.Hostname, e.IPs, true
 		}
 	}
-	if match == nil {
+	if !found {
 		return nil, false
 	}
-	return append([]net.IP(nil), match.IPs...), true
+	return append([]net.IP(nil), ips...), true
+}
+
+// Len returns the number of entries.
+func (r *Registry) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.entries)
+}
+
+// Origins returns the set of origins that own an entry.
+func (r *Registry) Origins() map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]bool, len(r.entries))
+	for _, e := range r.entries {
+		out[e.Origin] = true
+	}
+	return out
 }
 
 // Find matches an entry by hostname, FQDN, alias, display name or OS hostname.
