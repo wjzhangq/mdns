@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -282,6 +283,29 @@ func TestLookupMatchesOnlyLiveHostnames(t *testing.T) {
 	}
 	if _, ok := r.Lookup("dev-01", now.Add(2*time.Minute)); ok {
 		t.Error("expired entry returned")
+	}
+}
+
+// Lookup serves every DNS query, so its cost must not grow with the registry.
+func TestLookupAllocatesOnlyTheResult(t *testing.T) {
+	now := time.Now()
+	r := New(time.Minute)
+	for i := range 50 {
+		r.Apply(Entry{Origin: fmt.Sprint("o", i), Hostname: fmt.Sprint("h", i), Seq: 1, IPs: []net.IP{net.IPv4(10, 0, 0, byte(i))}}, now)
+	}
+	if n := testing.AllocsPerRun(10, func() { r.Lookup("h7", now) }); n > 1 {
+		t.Fatalf("Lookup made %v allocations", n)
+	}
+}
+
+func TestLenAndOrigins(t *testing.T) {
+	now := time.Now()
+	r := New(time.Minute)
+	r.Apply(Entry{Origin: "a", Hostname: "one", Seq: 1}, now)
+	r.Apply(Entry{Origin: "a", Hostname: "two", Seq: 1}, now)
+	r.Apply(Entry{Origin: "b", Hostname: "three", Seq: 1}, now)
+	if got := r.Origins(); r.Len() != 3 || len(got) != 2 || !got["a"] || !got["b"] {
+		t.Fatalf("len = %d, origins = %v", r.Len(), got)
 	}
 }
 

@@ -241,10 +241,14 @@ func (n *Node) send(m Message) {
 		links = append(links, tr)
 	}
 	n.mu.Unlock()
-	for _, tr := range links {
-		_ = tr.SendMulticast(m)
+	b, err := marshal(m)
+	if err != nil {
+		return
 	}
-	n.sendPeers(m)
+	for _, tr := range links {
+		_ = tr.sendRaw(b)
+	}
+	n.sendPeers(b)
 }
 
 func (n *Node) announceLoop() {
@@ -506,10 +510,7 @@ func (n *Node) noteOnLink(origin string, srcIP net.IP) {
 }
 
 func (n *Node) forgetOffline() {
-	alive := map[string]bool{}
-	for _, e := range n.Reg.List() {
-		alive[e.Origin] = true
-	}
+	alive := n.Reg.Origins()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for origin := range n.onLink {

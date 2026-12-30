@@ -95,7 +95,7 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 		defer dns.Close()
 	}
 	st := d.startStatus(func() status.Info {
-		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: len(reg.List()), Conflicts: reg.Conflicts(), Peers: cfg.Peers, SystemDNS: systemDNSStatus(dns)}
+		return status.Info{Mode: "serve", Hostname: rt.currentEntry().Hostname, PID: os.Getpid(), StartedAt: started, Hosts: reg.Len(), Conflicts: reg.Conflicts(), Peers: cfg.Peers, SystemDNS: systemDNSStatus(dns)}
 	})
 	if st != nil {
 		defer st.Close()

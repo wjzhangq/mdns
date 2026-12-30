@@ -41,6 +41,14 @@ func TestMessageRoundTrip(t *testing.T) {
 	}
 }
 
+func TestIsResponse(t *testing.T) {
+	query, _ := (&Message{Questions: []Question{{Name: "a.local", Type: TypeA, Class: ClassIN}}}).Marshal()
+	answer, _ := (&Message{Flags: flagResponse | flagAA}).Marshal()
+	if isResponse(query) || !isResponse(answer) || !isResponse(answer[:11]) {
+		t.Fatal("QR bit misread")
+	}
+}
+
 func TestNameCompressionDecode(t *testing.T) {
 	// Header + question "a.local" then an answer whose name is a pointer to offset 12.
 	q := []byte{1, 'a', 5, 'l', 'o', 'c', 'a', 'l', 0, 0, 1, 0, 1}

@@ -173,8 +173,11 @@ func collect(conn *net.UDPConn, timeout, grace time.Duration, match func(Record)
 			// Compact withdrawn records once, preserving the order of live answers.
 			return slices.DeleteFunc(out, func(r Record) bool { return r.TTL == 0 }), err
 		}
+		if !isResponse(buf[:n]) {
+			continue
+		}
 		m, err := Unmarshal(buf[:n])
-		if err != nil || m.Flags&flagResponse == 0 {
+		if err != nil {
 			continue
 		}
 		for _, r := range m.Answers {

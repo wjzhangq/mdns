@@ -205,8 +205,11 @@ func (r *Responder) hasConflict(gaddr *net.UDPAddr, candidate string) bool {
 			if err != nil {
 				break
 			}
+			if !isResponse(buf[:n]) {
+				continue
+			}
 			m, err := Unmarshal(buf[:n])
-			if err != nil || m.Flags&flagResponse == 0 {
+			if err != nil {
 				continue
 			}
 			for _, rec := range m.Answers {
@@ -268,8 +271,12 @@ func (r *Responder) loop(gaddr *net.UDPAddr) {
 			}
 			continue
 		}
+		// Most mDNS traffic is answers from other hosts; skip them undecoded.
+		if isResponse(buf[:n]) {
+			continue
+		}
 		m, err := Unmarshal(buf[:n])
-		if err != nil || m.Flags&flagResponse != 0 || len(m.Questions) == 0 {
+		if err != nil || len(m.Questions) == 0 {
 			continue
 		}
 		r.mu.RLock()

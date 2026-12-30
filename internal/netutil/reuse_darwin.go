@@ -26,6 +26,8 @@ func setGroupReuse(fd int) error {
 	return syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, soReusePort, 1)
 }
 
+func onlyJoinedGroups(int) error { return nil }
+
 func joinGroup(fd int, iface *net.Interface, group [4]byte) error {
 	mreq := &syscall.IPMreq{Multiaddr: group}
 	if v4 := InterfaceIPv4(iface); v4 != nil {

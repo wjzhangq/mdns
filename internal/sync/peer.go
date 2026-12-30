@@ -123,16 +123,12 @@ func (n *Node) resolvePeers() []*net.UDPAddr {
 	return out
 }
 
-// sendPeers pushes m to every peer (best effort).
-func (n *Node) sendPeers(m Message) {
+// sendPeers pushes an encoded message to every peer (best effort).
+func (n *Node) sendPeers(b []byte) {
 	n.mu.Lock()
 	conn := n.peerConn
 	n.mu.Unlock()
 	if conn == nil {
-		return
-	}
-	b, err := marshal(m)
-	if err != nil {
 		return
 	}
 	for _, addr := range n.resolvePeers() {
