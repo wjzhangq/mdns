@@ -78,7 +78,7 @@ jobs:
           mkdir -p "dist/${PKG}"
           CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "dist/${PKG}/mdnsd${EXT}" ./cmd/mdnsd
           CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "dist/${PKG}/mdns-cli${EXT}" ./cmd/mdns-cli
-          cp README.md "dist/${PKG}/README.md"
+          cp README.md LICENSE "dist/${PKG}/"
           (cd dist && zip -qr "${PKG}.zip" "${PKG}")
           (cd dist && sha256sum "${PKG}.zip" > "${PKG}.zip.sha256")
           echo "ARCHIVE=${PKG}.zip" >> "$GITHUB_ENV"
