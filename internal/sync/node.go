@@ -241,10 +241,14 @@ func (n *Node) send(m Message) {
 		links = append(links, tr)
 	}
 	n.mu.Unlock()
-	for _, tr := range links {
-		_ = tr.SendMulticast(m)
+	b, err := marshal(m)
+	if err != nil {
+		return
 	}
-	n.sendPeers(m)
+	for _, tr := range links {
+		_ = tr.sendRaw(b)
+	}
+	n.sendPeers(b)
 }
 
 func (n *Node) announceLoop() {

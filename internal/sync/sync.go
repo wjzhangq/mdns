@@ -175,7 +175,11 @@ func (t *Transport) SendMulticast(m Message) error {
 	if err != nil {
 		return err
 	}
-	_, err = t.send.WriteToUDP(b, t.group)
+	return t.sendRaw(b)
+}
+
+func (t *Transport) sendRaw(b []byte) error {
+	_, err := t.send.WriteToUDP(b, t.group)
 	return err
 }
 
