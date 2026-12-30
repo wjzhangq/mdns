@@ -185,15 +185,20 @@ No resolver, firewall or Docker settings are changed. Docker inheritance is unve
 
 - Root is not needed, only `CAP_NET_BIND_SERVICE` for port 53. The Linux
   systemd unit runs every mode as `DynamicUser=yes` with
-  `AmbientCapabilities=CAP_NET_BIND_SERVICE`, a bounding set of that one
-  capability and `NoNewPrivileges=yes`; mDNS (5353) and sync (5354) never
-  needed root. `StateDirectory=mdnsd` moves to `/var/lib/private/mdnsd` and is
+  `NoNewPrivileges=yes` and an empty `CapabilityBoundingSet=`; mDNS (5353)
+  and sync (5354) never needed root. Only with `--system-dns` does it get
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE` and a bounding set of that one
+  capability. `StateDirectory=mdnsd` moves to `/var/lib/private/mdnsd` and is
   chowned by systemd, so the node ID survives. The sandbox makes everything
   else read-only, so `--log-file` or `--state-dir` keeps the unit running as
-  root, and `service install` refuses a binary under `/tmp` or `/var/tmp`,
-  which the unit's private `/tmp` hides. A binary that also carries `setcap`
-  file capabilities still binds :53 under the sandbox. Foreground runs use
-  `setcap cap_net_bind_service=+ep <exe>`, which a new binary drops.
+  root. The transient user only has the "other" permission bits, so
+  `service install` refuses a binary under `/tmp` or `/var/tmp` (hidden by
+  the unit's private `/tmp`) or one whose file or any parent directory lacks
+  o+x, such as `~/go/bin/mdnsd` under a 0750 home, naming the path. A binary
+  that also carries `setcap` file capabilities still binds :53 under the
+  sandbox. Foreground runs use `setcap cap_net_bind_service=+ep <exe>`, which
+  a new binary drops; it lets every local user who can run the binary bind
+  any port below 1024, so multi-user hosts should prefer `service install`.
 - A bind that fails with `EACCES` is reported in the log and status as
   `permission denied binding port 53; grant once: sudo setcap
   cap_net_bind_service=+ep <exe>, or use 'mdnsd service install'`, with

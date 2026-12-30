@@ -5,7 +5,9 @@ package service
 import (
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -21,10 +23,13 @@ func Install(exe string, args []string) (string, error) {
 	}
 	execStart := strings.Join(quoted, " ")
 	rootless := runsRootless(args)
-	if rootless && (strings.HasPrefix(exe, "/tmp/") || strings.HasPrefix(exe, "/var/tmp/")) {
-		return "", fmt.Errorf("the service gets a private /tmp and cannot run %s; move mdnsd to e.g. /usr/local/bin first", exe)
+	if rootless {
+		if err := checkRootlessExe(exe); err != nil {
+			return "", err
+		}
 	}
-	if err := writeFile(unitPath, []byte(unitFile(execStart, rootless))); err != nil {
+	unit := unitFile(execStart, rootless, hasFlag(args, "system-dns"))
+	if err := writeFile(unitPath, []byte(unit)); err != nil {
 		return "", err
 	}
 	// enable --now would leave a running service on its previous arguments.
@@ -34,6 +39,53 @@ func Install(exe string, args []string) (string, error) {
 		}
 	}
 	return unitPath, nil
+}
+
+// checkRootlessExe returns an error when the DynamicUser unit could not exec
+// exe. The service gets a private /tmp, and the transient user owns nothing,
+// so only the "other" permission bits count: every directory on the path and
+// the binary need o+x.
+func checkRootlessExe(exe string) error {
+	paths := exePaths(exe)
+	for _, p := range paths {
+		if strings.HasPrefix(p, "/tmp/") || strings.HasPrefix(p, "/var/tmp/") {
+			return fmt.Errorf("the service gets a private /tmp and cannot run %s; move mdnsd to e.g. /usr/local/bin first", exe)
+		}
+	}
+	return checkOtherExec(exe)
+}
+
+// exePaths returns exe and, if different, its symlink target.
+func exePaths(exe string) []string {
+	paths := []string{filepath.Clean(exe)}
+	if real, err := filepath.EvalSymlinks(exe); err == nil && real != paths[0] {
+		paths = append(paths, real)
+	}
+	return paths
+}
+
+// checkOtherExec returns an error naming the first directory or file on the
+// way to exe that other users cannot execute.
+func checkOtherExec(exe string) error {
+	for _, p := range exePaths(exe) {
+		for dir := p; ; dir = filepath.Dir(dir) {
+			fi, err := os.Stat(dir)
+			if err != nil {
+				return err
+			}
+			if fi.Mode().Perm()&0o001 == 0 {
+				what := "directory"
+				if dir == p {
+					what = "binary"
+				}
+				return fmt.Errorf("the service runs as a transient non-root user and cannot run %s: %s %s has mode %04o and is not executable by other users; move mdnsd to e.g. /usr/local/bin first", exe, what, dir, fi.Mode().Perm())
+			}
+			if dir == "/" || dir == "." {
+				break
+			}
+		}
+	}
+	return nil
 }
 
 // runsRootless reports whether the unit can use DynamicUser. Its sandbox makes
@@ -47,16 +99,16 @@ func runsRootless(args []string) bool {
 
 // unitFile renders the systemd unit. System services have no $HOME, so
 // StateDirectory gives the node ID a place that survives restarts. A rootless
-// unit runs as a transient user and keeps only the capability to bind port 53
-// for --system-dns.
-func unitFile(execStart string, rootless bool) string {
+// unit runs as a transient user with no capabilities, except the one to bind
+// port 53 when systemDNS is set.
+func unitFile(execStart string, rootless, systemDNS bool) string {
 	sandbox := ""
 	if rootless {
-		sandbox = `DynamicUser=yes
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-NoNewPrivileges=yes
-`
+		sandbox = "DynamicUser=yes\nCapabilityBoundingSet=\n"
+		if systemDNS {
+			sandbox = "DynamicUser=yes\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"
+		}
+		sandbox += "NoNewPrivileges=yes\n"
 	}
 	return fmt.Sprintf(`[Unit]
 Description=mdnsd - LAN hostname registration daemon

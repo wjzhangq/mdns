@@ -52,6 +52,16 @@ func winArg(s string) string {
 	return b.String()
 }
 
+// hasFlag reports whether the boolean flag --name is present.
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		if k := strings.TrimLeft(a, "-"); k != a && k == name {
+			return true
+		}
+	}
+	return false
+}
+
 // flagValue returns the value of --name value or --name=value (last wins).
 func flagValue(args []string, name string) (string, bool) {
 	val, found := "", false
