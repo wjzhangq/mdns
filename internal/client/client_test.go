@@ -1,11 +1,43 @@
 package client
 
 import (
+	"net"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/wjzhangq/mdns/internal/mdns"
 	"github.com/wjzhangq/mdns/internal/registry"
+	"github.com/wjzhangq/mdns/internal/testnet"
 )
+
+func TestFetchFallsBackToMdnsWithoutWaitingTwice(t *testing.T) {
+	ifi := testnet.Iface(t)
+	const mdnsPort = 15469
+	r := mdns.NewResponder(mdns.ResponderConfig{
+		Iface: ifi, Group: "224.0.0.251", Port: mdnsPort,
+		Hostname: "mdns-fallback", IPs: []net.IP{net.ParseIP("192.0.2.66")},
+		TXT: []string{"id=fb", "os=box"}, SyncPort: 5354,
+	})
+	if err := r.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	start := time.Now()
+	entries, err := Fetch(Options{
+		Iface: ifi, Group: "224.0.0.251", MdnsPort: mdnsPort, SyncPort: 15468, Timeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Fatalf("fallback waited sequentially: %v", d)
+	}
+	if len(entries) != 1 || entries[0].Hostname != "mdns-fallback" {
+		t.Fatalf("entries = %+v", entries)
+	}
+}
 
 func TestParseServicesCompact(t *testing.T) {
 	got := parseServicesCompact("8080:openai-compatible+http:o,5173:video:c,22::o")

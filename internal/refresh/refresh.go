@@ -55,6 +55,7 @@ type Refresher struct {
 	inflight map[string]bool
 	pending  map[string]bool // hostname -> log the result (new/changed)
 	lookups  chan struct{}
+	wake     chan struct{}
 	wg       sync.WaitGroup
 }
 
@@ -84,7 +85,16 @@ func New(cfg Config) *Refresher {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &Refresher{cfg: cfg, known: map[string]hostState{}, inflight: map[string]bool{}, pending: map[string]bool{}, lookups: make(chan struct{}, maxLookups)}
+	return &Refresher{cfg: cfg, known: map[string]hostState{}, inflight: map[string]bool{}, pending: map[string]bool{}, lookups: make(chan struct{}, maxLookups), wake: make(chan struct{}, 1)}
+}
+
+// Notify schedules an immediate refresh pass, so new or changed hosts do not
+// wait for the next tick. It never blocks.
+func (r *Refresher) Notify() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 }
 
 // Due returns the hostnames that need a refresh at now: hosts never refreshed
@@ -244,6 +254,8 @@ func (r *Refresher) Run(stop <-chan struct{}) {
 			return
 		case now := <-t.C:
 			r.Tick(now)
+		case <-r.wake:
+			r.Tick(time.Now())
 		}
 	}
 }

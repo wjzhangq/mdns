@@ -52,6 +52,7 @@ type Publisher struct {
 	cfg    Config
 	mu     sync.Mutex
 	active map[string]*proxied
+	wake   chan struct{}
 }
 
 func New(cfg Config) *Publisher {
@@ -61,7 +62,16 @@ func New(cfg Config) *Publisher {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &Publisher{cfg: cfg, active: map[string]*proxied{}}
+	return &Publisher{cfg: cfg, active: map[string]*proxied{}, wake: make(chan struct{}, 1)}
+}
+
+// Notify schedules an immediate Sync, so registry changes are published
+// without waiting for the periodic tick. It never blocks.
+func (p *Publisher) Notify() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
 }
 
 // Candidates returns the entries to proxy: hosts whose addresses are all off
@@ -193,8 +203,8 @@ func (p *Publisher) Hostnames() []string {
 	return out
 }
 
-// Run reconciles every 2 seconds until stop is closed, then withdraws all
-// proxied records.
+// Run reconciles on every Notify and at most every 2 seconds until stop is
+// closed, then withdraws all proxied records.
 func (p *Publisher) Run(stop <-chan struct{}) {
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
@@ -205,6 +215,7 @@ func (p *Publisher) Run(stop <-chan struct{}) {
 			p.closeAll()
 			return
 		case <-t.C:
+		case <-p.wake:
 		}
 	}
 }

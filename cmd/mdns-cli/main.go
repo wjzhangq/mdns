@@ -82,7 +82,7 @@ func main() {
 	fs.BoolVar(&f.systemOnly, "system", false, "resolve using the OS resolver")
 	fs.BoolVar(&f.noRefresh, "no-refresh", false, "skip standard mDNS cache refresh before query output")
 	fs.BoolVar(&f.noVerify, "no-verify", false, "skip checking which IPs are reachable from this host")
-	fs.DurationVar(&f.interval, "interval", 30*time.Second, "monitor snapshot reconcile interval")
+	fs.DurationVar(&f.interval, "interval", client.DefaultWatchInterval, "monitor snapshot reconcile interval")
 	fs.Var(&f.types, "type", "filter by service type (repeatable or comma separated)")
 	fs.BoolVar(&f.open, "open", false, "only show open services")
 	fs.StringVar(&f.domain, "domain", "", "filter by domain")
@@ -456,12 +456,26 @@ func printEntry(opt client.Options, r client.ListEntry, f cliFlags, refresh *cli
 		}
 		fmt.Printf("Client resolve:  %s\n", directResult(refresh))
 	} else {
-		sysIPs, sysErr := client.SystemResolve(fqdn)
+		var sysIPs, cliIPs []net.IP
+		var sysErr, cliErr error
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sysIPs, sysErr = client.SystemResolve(fqdn)
+		}()
+		if !f.systemOnly {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cliIPs, cliErr = client.ClientResolve(opt, fqdn)
+			}()
+		}
+		wg.Wait()
 		fmt.Printf("System resolve:  %s\n", ipResult(sysIPs, sysErr))
 		if f.systemOnly {
 			return
 		}
-		cliIPs, cliErr := client.ClientResolve(opt, fqdn)
 		fmt.Printf("Client resolve:  %s\n", ipResult(cliIPs, cliErr))
 	}
 

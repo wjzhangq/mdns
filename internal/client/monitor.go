@@ -36,9 +36,12 @@ type MonitorUpdate struct {
 	Entries  []registry.Entry
 }
 
+// DefaultWatchInterval is the monitor's periodic snapshot reconcile interval.
+const DefaultWatchInterval = 10 * time.Second
+
 // WatchOptions configures the monitor loop.
 type WatchOptions struct {
-	Interval time.Duration // periodic snapshot reconcile; default 30s
+	Interval time.Duration // periodic snapshot reconcile; default 10s
 	TTL      time.Duration // entry expiry without refresh; default 90s
 }
 
@@ -298,7 +301,7 @@ func sortEvents(events []MonitorEvent) {
 // reconciles with a periodic snapshot to recover from lost announcements.
 func Watch(ctx context.Context, opt Options, wopt WatchOptions, onChange func(MonitorUpdate)) error {
 	if wopt.Interval <= 0 {
-		wopt.Interval = 30 * time.Second
+		wopt.Interval = DefaultWatchInterval
 	}
 	if wopt.TTL <= 0 {
 		wopt.TTL = 90 * time.Second

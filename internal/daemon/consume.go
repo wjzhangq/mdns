@@ -39,13 +39,6 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 			Registry: reg, Ifaces: netIfacePtrs(ifaces), Group: cfg.Group,
 			MdnsPort: cfg.MdnsPort, SyncPort: cfg.SyncPort, Origin: d.origin, Logf: logf,
 		})
-		go func() {
-			defer close(proxyDone)
-			proxyPub.Run(stop)
-		}()
-		logf("proxy-publish: hosts learned from peers on other subnets are published on this link")
-	} else {
-		close(proxyDone)
 	}
 
 	dns := d.startSystemDNS()
@@ -72,6 +65,21 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 		},
 		Logf: logf,
 	})
+	reg.OnChange(func() {
+		refresher.Notify()
+		if proxyPub != nil {
+			proxyPub.Notify()
+		}
+	})
+	if proxyPub != nil {
+		go func() {
+			defer close(proxyDone)
+			proxyPub.Run(stop)
+		}()
+		logf("proxy-publish: hosts learned from peers on other subnets are published on this link")
+	} else {
+		close(proxyDone)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

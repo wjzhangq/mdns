@@ -13,9 +13,10 @@ lives. See `README.md` for the overview and design rationale.
 - `mdnsd consume [flags]` — consumer mode.
   - Joins the sync channel, listens to announcements, caches the registry **in
     memory only**. Never publishes and never answers snapshot requests.
-  - Keeps this host's system mDNS cache warm (`internal/refresh`): new or
-    changed hosts are queried immediately, every host is re-queried every 60s,
-    at most 32 hosts per 1s tick. Questions are batched A queries for IPv4
+  - Keeps this host's system mDNS cache warm (`internal/refresh`): registry
+    changes wake the refresher immediately, so new or changed hosts are
+    queried at once; every host is re-queried every 60s, at most 32 hosts per
+    1s tick. Questions are batched A queries for IPv4
     (~1200-byte packets, one question per name) sent from source port 5353, so
     answers come back multicast and the OS responder caches them; each host is
     also looked up through the OS resolver, which keeps only IPv4. Only
@@ -50,7 +51,7 @@ lives. See `README.md` for the overview and design rationale.
   - `monitor` starts a passive sync-channel listener, takes an initial snapshot
     (sync-first, mDNS fallback), applies `announce`/`bye` events using the same
     merge rules, refreshes TTL on every announce (even equal `seq`), and
-    reconciles with a periodic snapshot (default 30s) as a fallback. Entries
+    reconciles with a periodic snapshot (default 10s) as a fallback. Entries
     expire after their own `ttl_ms` (90s when absent) without refresh. It redraws a human-readable table with an
     `UPDATED` column only when content changes; no JSON stream. Update lines
     describe the change (`restarted`, `ips a->b`, `8080 closed->open`,
@@ -174,9 +175,10 @@ peer-learned hosts on its link so system resolvers there can resolve them.
 A host is proxied only if none of its IPs is inside any local interface
 subnet and no conflicting claim has an on-link IP; at most 64 hosts. Records
 are the normal A/PTR/SRV/TXT set with the remote IPv4 addresses and
-`TXT via=<proxy origin>`; IP changes re-announce, removal sends goodbye. Only
-sync-learned entries are proxied (never mDNS observations), so facing
-proxies cannot loop.
+`TXT via=<proxy origin>`; IP changes re-announce, removal sends goodbye.
+Registry changes wake the publisher immediately (the 2s tick is only a
+fallback). Only sync-learned entries are proxied (never mDNS observations), so
+facing proxies cannot loop.
 
 ## Shared DNS (`--system-dns`, experimental Linux listener only)
 
@@ -252,7 +254,7 @@ No resolver, firewall or Docker settings are changed. Docker inheritance is unve
    An interface that cannot be opened is retried on each rescan while the others
    are used; only when none works does the process exit.
 5. A multicast self-check runs on startup in service mode.
-6. Both modes rescan every 30s (`internal/daemon/ifaces.go`). The sync channel
+6. Both modes rescan every 10s (`internal/daemon/ifaces.go`). The sync channel
    uses every selected interface: a new, re-plugged or re-addressed one gets new
    sockets and a fresh snapshot request, unchanged ones only renew
    their group membership, in case the interface went away and came back between

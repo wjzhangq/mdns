@@ -117,11 +117,13 @@ func (r *Registry) newConflictLocked(hostname string, now time.Time) *Conflict {
 	return c
 }
 
-func (r *Registry) pruneConflictsLocked(now time.Time) {
+func (r *Registry) pruneConflictsLocked(now time.Time) bool {
+	changed := false
 	for host, byOrigin := range r.claims {
 		for origin, cl := range byOrigin {
 			if now.Sub(cl.SeenAt) > cl.ttl {
 				delete(byOrigin, origin)
+				changed = true
 			}
 		}
 		if len(byOrigin) == 0 {
@@ -131,6 +133,7 @@ func (r *Registry) pruneConflictsLocked(now time.Time) {
 	for host, at := range r.seqJumps {
 		if now.Sub(at) > r.ttl {
 			delete(r.seqJumps, host)
+			changed = true
 		}
 	}
 	for host := range r.flagged {
@@ -138,4 +141,5 @@ func (r *Registry) pruneConflictsLocked(now time.Time) {
 			delete(r.flagged, host)
 		}
 	}
+	return changed
 }

@@ -24,44 +24,62 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 	for _, r := range reports {
 		logf("interface %s: %s (%s)", r.Name, r.State, r.Reason)
 	}
+	started := time.Now()
 
-	entry := registry.Entry{
-		Origin:      d.origin,
-		Hostname:    cfg.Hostname,
-		OSHostname:  osHostname(),
-		IPs:         ips,
-		Domain:      cfg.Domain,
-		DisplayName: cfg.Name,
-		Services:    withChangeTimes(nil, servicesFor(cfg, ports.ProbeAll(cfg.Ports(), ips, ports.DefaultTimeout))),
-		StartedAt:   time.Now(),
-	}
+	// Probe ports, bind/probe mDNS responders and start sync bootstrap
+	// concurrently so the first announcements are not delayed by their sum.
+	services := make(chan []registry.Service, 1)
+	go func() {
+		services <- withChangeTimes(nil, servicesFor(cfg, ports.ProbeAll(cfg.Ports(), ips, ports.DefaultTimeout)))
+	}()
+	node := d.newNode(true)
+	type linkStart struct{ warn, err error }
+	links := make(chan linkStart, 1)
+	go func() {
+		warn, err := openLinks(node, ifaces)
+		if err == nil {
+			err = node.StartPeers(cfg.Peers)
+		}
+		links <- linkStart{warn, err}
+	}()
 
 	if err := platform.MulticastSelfCheck(&ifaces[0].Net, cfg.Group); err != nil {
 		logf("warning: %v", err)
 	}
-	responders, actual, respWarn := startResponders(cfg, ifaces, buildTXT(entry))
+	responders, actual, respWarn := prepareResponders(cfg, ifaces)
 	if len(responders) == 0 {
+		node.Close()
+		<-links
 		return respWarn
 	}
 	if actual != cfg.Hostname {
 		logf("hostname %q in use, using %q instead", cfg.Hostname, actual)
 	}
-	entry.Hostname = actual
-
-	node := d.newNode(true)
-	syncWarn, err := openLinks(node, ifaces)
-	if err == nil {
-		err = node.StartPeers(cfg.Peers)
-	}
-	if err != nil {
+	link := <-links
+	if link.err != nil {
 		node.Close()
 		closeResponders(responders)
-		return err
+		return link.err
 	}
 	if len(cfg.Peers) > 0 {
 		logf("exchanging registries with peers: %s", strings.Join(cfg.Peers, ","))
 	}
+
+	entry := registry.Entry{
+		Origin:      d.origin,
+		Hostname:    actual,
+		OSHostname:  osHostname(),
+		IPs:         ips,
+		Domain:      cfg.Domain,
+		DisplayName: cfg.Name,
+		Services:    <-services,
+		StartedAt:   started,
+	}
 	entry = node.SetLocal(entry, time.Now())
+	txt := buildTXT(entry)
+	for _, r := range responders {
+		r.Publish(txt)
+	}
 
 	rt := &serviceRuntime{
 		runner:     d,
@@ -69,14 +87,9 @@ func (d *runner) serve(ifaces []platform.Iface, reports []platform.Report, stop 
 		entry:      entry,
 		responders: responders,
 		ifaceIPs:   ipsByLink(ifaces),
-		linkErr:    d.logLinkError("", errors.Join(syncWarn, respWarn)),
-	}
-	txt := buildTXT(entry)
-	for _, r := range responders {
-		r.Update(txt)
+		linkErr:    d.logLinkError("", errors.Join(link.warn, respWarn)),
 	}
 	logf("service mode: %s.local (os=%s, services=%d) on %s", entry.Hostname, entry.OSHostname, len(entry.Services), ifaceNames(ifaces))
-	started := entry.StartedAt
 	dns := d.startSystemDNS()
 	if dns != nil {
 		defer dns.Close()
@@ -277,6 +290,36 @@ func (s *serviceRuntime) updateLocalIPs(ips []net.IP) bool {
 	s.entry.IPs = ips
 	s.entry = s.node.SetLocal(s.entry, time.Now())
 	return true
+}
+
+// prepareResponders binds and probes every interface it can without
+// publishing yet. The first one that works decides the hostname. err covers
+// the interfaces that failed.
+func prepareResponders(cfg config.Config, ifaces []platform.Iface) (out map[linkID]*mdns.Responder, hostname string, err error) {
+	if len(ifaces) == 0 {
+		return nil, "", fmt.Errorf("no interfaces selected")
+	}
+	out = map[linkID]*mdns.Responder{}
+	var errs []error
+	for _, ifc := range ifaces {
+		if len(out) == 0 {
+			r := newResponder(cfg, ifc, cfg.Hostname, nil)
+			if err := r.Prepare(); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			hostname = r.Hostname()
+			out[idOf(ifc)] = r
+			continue
+		}
+		r := newResponder(cfg, ifc, hostname, nil)
+		if err := r.PrepareAs(hostname); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		out[idOf(ifc)] = r
+	}
+	return out, hostname, errors.Join(errs...)
 }
 
 // startResponders publishes on every interface it can. The first one that works

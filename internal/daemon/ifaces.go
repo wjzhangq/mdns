@@ -12,7 +12,7 @@ import (
 
 const (
 	defaultIfaceRetry  = 5 * time.Second
-	defaultIfaceRescan = 30 * time.Second
+	defaultIfaceRescan = 10 * time.Second
 )
 
 // waitIfaces returns the interfaces to use, waiting until there are any: a

@@ -127,6 +127,38 @@ func TestLookupsSkippedByFullPoolRetryNextTick(t *testing.T) {
 	}
 }
 
+func TestNotifyRefreshesBeforeNextTick(t *testing.T) {
+	reg := registry.New(time.Hour)
+	rec := &recorder{}
+	r := New(Config{Registry: reg, Send: rec.send, Lookup: rec.lookup, Renew: time.Minute})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.Run(stop)
+	}()
+	time.Sleep(50 * time.Millisecond) // let the initial tick finish
+	reg.Apply(registry.Entry{Origin: "a", Hostname: "dev-a", Seq: 1}, time.Now())
+	r.Notify()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		rec.mu.Lock()
+		sent := len(rec.sent)
+		rec.mu.Unlock()
+		if sent > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(stop)
+	<-done
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.sent) != 1 || !reflect.DeepEqual(rec.sent[0], []string{"dev-a.local"}) {
+		t.Fatalf("wake did not refresh in time: %v", rec.sent)
+	}
+}
+
 func TestTickLimitsBatchAndForgetsRemovedHosts(t *testing.T) {
 	reg := registry.New(time.Hour)
 	now := time.Now()

@@ -41,6 +41,7 @@ func TestResponderQuery(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("query took %v although it was answered", d)
 	}
+	browseStart := time.Now()
 	all, err := Browse(ifi, "224.0.0.251", port, 1500*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +52,35 @@ func TestResponderQuery(t *testing.T) {
 	}
 	if !types[TypePTR] || !types[TypeSRV] || !types[TypeTXT] {
 		t.Fatalf("browse missing record types, got %v", types)
+	}
+	if d := time.Since(browseStart); d > time.Second {
+		t.Fatalf("browse took %v although it was answered", d)
+	}
+}
+
+func TestPrepareDefersPublishing(t *testing.T) {
+	ifi := testnet.Iface(t)
+	const port = 15475
+	r := NewResponder(ResponderConfig{
+		Iface: ifi, Group: "224.0.0.251", Port: port,
+		Hostname: "deferred-publish", IPs: []net.IP{net.ParseIP("192.0.2.59")}, SyncPort: 5354,
+	})
+	if err := r.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if recs, err := Query(ifi, "224.0.0.251", port, "deferred-publish.local", TypeA, 250*time.Millisecond); err != nil {
+		t.Fatal(err)
+	} else if len(recs) != 0 {
+		t.Fatalf("prepared responder answered before Publish: %+v", recs)
+	}
+	r.Publish([]string{"id=test"})
+	recs, err := Query(ifi, "224.0.0.251", port, "deferred-publish.local", TypeA, 1500*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) == 0 || ParseIP(recs[0]).String() != "192.0.2.59" {
+		t.Fatalf("records after Publish = %+v", recs)
 	}
 }
 

@@ -97,6 +97,38 @@ type Registry struct {
 	seqJumps   map[string]time.Time        // hostname -> last suspicious seq jump
 	flagged    map[string]bool             // hostnames already reported to onConflict
 	onConflict func(hostname string, c Conflict)
+	onChange   []func()
+}
+
+// OnChange registers fn to run after entries or conflicts visibly change.
+// Callbacks run outside the registry lock and should not block.
+func (r *Registry) OnChange(fn func()) {
+	if fn == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onChange = append(r.onChange, fn)
+	r.mu.Unlock()
+}
+
+func (r *Registry) changesLocked() []func() {
+	if len(r.onChange) == 0 {
+		return nil
+	}
+	return append([]func(){}, r.onChange...)
+}
+
+func (r *Registry) changesForLocked(changed bool) []func() {
+	if !changed {
+		return nil
+	}
+	return r.changesLocked()
+}
+
+func runCallbacks(fns []func()) {
+	for _, fn := range fns {
+		fn()
+	}
 }
 
 func New(ttl time.Duration) *Registry {
@@ -148,10 +180,15 @@ func (r *Registry) Apply(e Entry, now time.Time) bool {
 	}
 	newly := r.newConflictLocked(e.Hostname, now)
 	cb := r.onConflict
+	var changes []func()
+	if accepted || newly != nil {
+		changes = r.changesLocked()
+	}
 	r.mu.Unlock()
 	if newly != nil && cb != nil {
 		cb(e.Hostname, *newly)
 	}
+	runCallbacks(changes)
 	return accepted
 }
 
@@ -252,56 +289,79 @@ func (r *Registry) dropLocked(hostname string, now time.Time) {
 // other origins alone.
 func (r *Registry) Remove(origin, hostname string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	changed := false
 	if r.losers[hostname].Origin == origin {
 		delete(r.losers, hostname)
+		changed = true
 	}
 	if r.entries[hostname].Origin == origin {
 		r.dropLocked(hostname, time.Now())
+		changed = true
 	}
-	delete(r.claims[hostname], origin)
+	if _, ok := r.claims[hostname][origin]; ok {
+		delete(r.claims[hostname], origin)
+		changed = true
+	}
 	if len(r.claims[hostname]) == 0 {
 		delete(r.claims, hostname)
 	}
+	changes := r.changesForLocked(changed)
+	r.mu.Unlock()
+	runCallbacks(changes)
 }
 
 // RemoveOrigin deletes all entries owned by origin.
 func (r *Registry) RemoveOrigin(origin string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	changed := false
 	for k, e := range r.losers {
 		if e.Origin == origin {
 			delete(r.losers, k)
+			changed = true
 		}
 	}
 	for k, e := range r.entries {
 		if e.Origin == origin {
 			r.dropLocked(k, time.Now())
+			changed = true
 		}
 	}
 	for host, byOrigin := range r.claims {
-		delete(byOrigin, origin)
+		if _, ok := byOrigin[origin]; ok {
+			delete(byOrigin, origin)
+			changed = true
+		}
 		if len(byOrigin) == 0 {
 			delete(r.claims, host)
 		}
 	}
+	changes := r.changesForLocked(changed)
+	r.mu.Unlock()
+	runCallbacks(changes)
 }
 
 // Expire removes entries past their TTL.
 func (r *Registry) Expire(now time.Time) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	changed := false
 	for k, e := range r.losers {
 		if now.After(e.ExpiresAt) {
 			delete(r.losers, k)
+			changed = true
 		}
 	}
 	for k, e := range r.entries {
 		if !e.ExpiresAt.IsZero() && now.After(e.ExpiresAt) {
 			r.dropLocked(k, now)
+			changed = true
 		}
 	}
-	r.pruneConflictsLocked(now)
+	if r.pruneConflictsLocked(now) {
+		changed = true
+	}
+	changes := r.changesForLocked(changed)
+	r.mu.Unlock()
+	runCallbacks(changes)
 }
 
 // List returns a sorted snapshot of all entries, annotated with conflicts.

@@ -49,22 +49,55 @@ func NewResponder(cfg ResponderConfig) *Responder {
 // Start probes for a free hostname (appending -2, -3 ... on conflict),
 // binds the multicast socket, and starts answering queries.
 func (r *Responder) Start() error {
-	if err := r.bind(); err != nil {
+	if err := r.Prepare(); err != nil {
 		return err
 	}
-	r.hostname = r.probe(r.groupAddr())
-	return r.run()
+	r.Publish(r.cfg.TXT)
+	return nil
 }
 
 // StartAs binds the multicast socket and serves with a hostname that was
 // already resolved on another interface, so all interfaces publish the same
 // name without probing again.
 func (r *Responder) StartAs(hostname string) error {
+	if err := r.PrepareAs(hostname); err != nil {
+		return err
+	}
+	r.Publish(r.cfg.TXT)
+	return nil
+}
+
+// Prepare binds the multicast socket and probes for a free hostname without
+// answering queries or announcing records yet. Call Publish once the final
+// records are known, so the first announcement carries complete data.
+func (r *Responder) Prepare() error {
+	if err := r.bind(); err != nil {
+		return err
+	}
+	r.hostname = r.probe(r.groupAddr())
+	return nil
+}
+
+// PrepareAs binds the multicast socket for a hostname already resolved on
+// another interface, without probing again or publishing records yet.
+func (r *Responder) PrepareAs(hostname string) error {
 	if err := r.bind(); err != nil {
 		return err
 	}
 	r.hostname = hostname
-	return r.run()
+	return nil
+}
+
+// Publish builds the records for txt, starts answering queries and announces
+// the records.
+func (r *Responder) Publish(txt []string) {
+	r.mu.Lock()
+	r.records = r.buildRecords(txt)
+	r.mu.Unlock()
+	r.closed = make(chan struct{})
+	r.done = make(chan struct{})
+	go r.loop(r.groupAddr())
+	r.announce(true)
 }
 
 func (r *Responder) groupAddr() *net.UDPAddr {
@@ -89,17 +122,6 @@ func (r *Responder) bind() error {
 	}
 	r.conn = conn
 	r.send = send
-	return nil
-}
-
-func (r *Responder) run() error {
-	r.mu.Lock()
-	r.records = r.buildRecords(r.cfg.TXT)
-	r.mu.Unlock()
-	r.closed = make(chan struct{})
-	r.done = make(chan struct{})
-	go r.loop(r.groupAddr())
-	r.announce(true)
 	return nil
 }
 
@@ -132,18 +154,23 @@ func (r *Responder) Rejoin() {
 	netutil.RejoinGroup(r.conn, r.cfg.Iface, r.groupAddr().IP)
 }
 
-// Close sends goodbye packets and stops the responder.
+// Close sends goodbye packets and stops the responder. A responder that was
+// only prepared (never published) just releases its sockets.
 func (r *Responder) Close() {
 	if r.conn == nil {
 		return
 	}
 	r.closeOnce.Do(func() {
-		close(r.closed)
+		if r.closed != nil {
+			close(r.closed)
+		}
 		r.sendGoodbye()
 		r.conn.Close()
 		r.send.Close()
 	})
-	<-r.done
+	if r.done != nil {
+		<-r.done
+	}
 }
 
 func (r *Responder) probe(gaddr *net.UDPAddr) string {
@@ -404,6 +431,9 @@ func (r *Responder) sendGoodbye() {
 		recs = append(recs, rec)
 	}
 	r.mu.RUnlock()
+	if len(recs) == 0 {
+		return
+	}
 	pkt, err := (&Message{Flags: flagResponse | flagAA, Answers: recs}).Marshal()
 	if err != nil {
 		return

@@ -33,6 +33,38 @@ func TestCandidatesSkipsLocalAndLocallyClaimed(t *testing.T) {
 	}
 }
 
+func TestNotifyPublishesBeforeNextTick(t *testing.T) {
+	ifi := testnet.Iface(t)
+	const port = 15466
+	reg := registry.New(time.Minute)
+	p := New(Config{
+		Registry: reg, Ifaces: []*net.Interface{ifi}, Group: "224.0.0.251",
+		MdnsPort: port, SyncPort: 5354, Origin: "proxy", LocalNets: []*net.IPNet{},
+	})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Run(stop)
+	}()
+	time.Sleep(100 * time.Millisecond) // initial Sync with an empty registry
+	reg.Apply(registry.Entry{Origin: "far", Hostname: "far-fast", Seq: 1, IPs: []net.IP{net.ParseIP("203.0.113.8")}}, time.Now())
+	p.Notify()
+	deadline := time.Now().Add(700 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if hosts := p.Hostnames(); len(hosts) == 1 && hosts[0] == "far-fast" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	hosts := p.Hostnames()
+	close(stop)
+	<-done
+	if len(hosts) != 1 || hosts[0] != "far-fast" {
+		t.Fatalf("wake did not publish in time: %v", hosts)
+	}
+}
+
 func TestPublisherAnswersForRemoteHost(t *testing.T) {
 	ifi := testnet.Iface(t)
 	const port = 15462

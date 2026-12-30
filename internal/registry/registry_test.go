@@ -370,6 +370,65 @@ func TestRelayedAgeIsJudgedByKnownTTL(t *testing.T) {
 	}
 }
 
+func TestOnChangeFiresForVisibleChangesOnly(t *testing.T) {
+	r := New(10 * time.Second)
+	now := time.Now()
+	var calls int
+	r.OnChange(func() { calls++ })
+
+	e := Entry{Origin: "o", Hostname: "dev", Seq: 1}
+	r.Apply(e, now)
+	if calls != 1 {
+		t.Fatalf("apply new entry calls = %d, want 1", calls)
+	}
+	if r.Apply(e, now) {
+		t.Fatal("equal seq should be ignored")
+	}
+	if calls != 1 {
+		t.Fatalf("rejected apply calls = %d, want 1", calls)
+	}
+	// TTL-only refreshes must not wake subscribers.
+	r.Touch(e, now.Add(time.Second))
+	r.Refresh("o", now.Add(time.Second))
+	if calls != 1 {
+		t.Fatalf("ttl refresh calls = %d, want 1", calls)
+	}
+	e.Seq = 2
+	r.Apply(e, now)
+	if calls != 2 {
+		t.Fatalf("apply update calls = %d, want 2", calls)
+	}
+	r.RemoveOrigin("o")
+	if calls != 3 {
+		t.Fatalf("remove origin calls = %d, want 3", calls)
+	}
+	r.RemoveOrigin("o")
+	if calls != 3 {
+		t.Fatalf("empty remove calls = %d, want 3", calls)
+	}
+	r.Apply(e, now)
+	r.Expire(now.Add(11 * time.Second))
+	if calls != 5 {
+		t.Fatalf("apply+expire calls = %d, want 5", calls)
+	}
+	r.Expire(now.Add(12 * time.Second))
+	if calls != 5 {
+		t.Fatalf("no-op expire calls = %d, want 5", calls)
+	}
+}
+
+func TestOnChangeFiresForNewConflict(t *testing.T) {
+	r := New(time.Minute)
+	now := time.Now()
+	var calls int
+	r.OnChange(func() { calls++ })
+	r.Apply(Entry{Origin: "a", Hostname: "dev", Seq: 1}, now)
+	r.Apply(Entry{Origin: "b", Hostname: "dev", Seq: 2}, now)
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+}
+
 func TestOtherClaimantTakesOverHostname(t *testing.T) {
 	for name, drop := range map[string]func(*Registry){
 		"rename": func(r *Registry) { r.Remove("a", "dev") },

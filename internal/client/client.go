@@ -24,24 +24,35 @@ type Options struct {
 }
 
 // Fetch returns the aggregated registry, preferring the sync snapshot channel
-// and falling back to mDNS DNS-SD browsing when no peer answers.
+// and falling back to mDNS DNS-SD browsing when no peer answers. The fallback
+// browse runs alongside the sync request, so its answers are ready as soon as
+// the sync request is known to be empty.
 func Fetch(opt Options) ([]registry.Entry, error) {
 	if opt.Timeout <= 0 {
 		opt.Timeout = 1500 * time.Millisecond
 	}
+	type browseResult struct {
+		entries []registry.Entry
+		err     error
+	}
+	browsed := make(chan browseResult, 1)
+	go func() {
+		entries, err := BrowseEntries(opt)
+		browsed <- browseResult{entries, err}
+	}()
 	entries, err := sync.RequestSnapshotWithPeers(opt.Iface, opt.Group, opt.SyncPort, opt.Peers, opt.Timeout)
 	if err == nil && len(entries) > 0 {
 		return entries, nil
 	}
-	fallback, ferr := BrowseEntries(opt)
-	if ferr != nil {
+	res := <-browsed
+	if res.err != nil {
 		if err != nil {
-			return nil, fmt.Errorf("sync snapshot: %v; mdns browse: %v", err, ferr)
+			return nil, fmt.Errorf("sync snapshot: %v; mdns browse: %v", err, res.err)
 		}
-		return nil, ferr
+		return nil, res.err
 	}
-	if len(fallback) > 0 {
-		return fallback, nil
+	if len(res.entries) > 0 {
+		return res.entries, nil
 	}
 	if err != nil {
 		return nil, err

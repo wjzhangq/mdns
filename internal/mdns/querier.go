@@ -13,6 +13,10 @@ import (
 // other responders that answer the same name.
 const answerGrace = 100 * time.Millisecond
 
+// browseGrace is how long Browse keeps listening after the first answer, for
+// other responders and trailing additional records.
+const browseGrace = 300 * time.Millisecond
+
 // Query sends a single mDNS question on iface and returns the matching answers
 // shortly after the first one, or nothing once timeout elapses.
 func Query(iface *net.Interface, group string, port int, name string, qtype uint16, timeout time.Duration) ([]Record, error) {
@@ -127,7 +131,7 @@ func Browse(iface *net.Interface, group string, port int, timeout time.Duration)
 	if _, err := send.WriteToUDP(pkt, gaddr); err != nil {
 		return nil, fmt.Errorf("send browse: %w", err)
 	}
-	return collect(conn, timeout, timeout, func(Record) bool { return true })
+	return collect(conn, timeout, browseGrace, func(Record) bool { return true })
 }
 
 func openSocket(iface *net.Interface, port int, gaddr *net.UDPAddr) (*net.UDPConn, *net.UDPConn, error) {
