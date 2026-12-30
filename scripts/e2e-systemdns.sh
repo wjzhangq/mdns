@@ -34,7 +34,6 @@ if [[ -e "$SERVICE_UNIT" ]]; then
 fi
 
 IMAGE=alpine:3.20
-FAKE_UPSTREAM=127.0.0.54
 EXPECTED_UPSTREAM_IP=192.0.2.123
 NET_NAME=mdnsd-e2e-net
 
@@ -111,9 +110,25 @@ CGO_ENABLED=0 go build -o "$WORK/mdnsd" ./cmd/mdnsd || fail "go build mdnsd"
 CGO_ENABLED=0 go build -o "$WORK/fakeupstream" ./internal/systemdns/testdata/fakeupstream || fail "go build fakeupstream"
 chmod 755 "$WORK/mdnsd" "$WORK/fakeupstream"
 
-log "starting fake upstream DNS on $FAKE_UPSTREAM:53"
-"$WORK/fakeupstream" "$FAKE_UPSTREAM:53" >"$WORK/fakeupstream.log" 2>&1 &
-FAKE_PID=$!
+: >"$WORK/fakeupstream.log"
+log "starting fake upstream DNS on a free loopback address"
+# Hosts with systemd-resolved already listen on 127.0.0.53:53 and
+# 127.0.0.54:53, so probe candidate addresses until one can be bound.
+FAKE_UPSTREAM=""
+for last in $(seq 54 73); do
+  addr=127.0.0.$last
+  "$WORK/fakeupstream" "$addr:53" >>"$WORK/fakeupstream.log" 2>&1 &
+  pid=$!
+  sleep 0.3
+  if kill -0 "$pid" 2>/dev/null; then
+    FAKE_UPSTREAM=$addr
+    FAKE_PID=$pid
+    break
+  fi
+  wait "$pid" 2>/dev/null || true
+done
+[[ -n "$FAKE_UPSTREAM" ]] || fail "no free loopback address for fake upstream"
+log "fake upstream DNS listening on $FAKE_UPSTREAM:53"
 wait_until 5 "fake upstream" bash -c "[[ \"\$(dig +short @$FAKE_UPSTREAM example.test A 2>/dev/null)\" == $EXPECTED_UPSTREAM_IP ]]"
 
 log "pointing /etc/resolv.conf at the fake upstream"
