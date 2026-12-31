@@ -215,6 +215,9 @@ func describeStatus(info status.Info) string {
 	if info.SystemDNS != nil {
 		s += ", " + info.SystemDNS.String()
 	}
+	if info.SystemMDNS != "" {
+		s += ", system mDNS " + info.SystemMDNS
+	}
 	return s + ")"
 }
 

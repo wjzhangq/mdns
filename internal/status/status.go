@@ -24,6 +24,8 @@ type Info struct {
 	Proxied   []string  `json:"proxied,omitempty"`
 	// SystemDNS is set when the daemon runs with --system-dns.
 	SystemDNS *SystemDNS `json:"system_dns,omitempty"`
+	// SystemMDNS is "ok" or "degraded" when the daemon tested the OS resolver.
+	SystemMDNS string `json:"system_mdns,omitempty"`
 }
 
 // SystemDNS reports the DNS server for host and containers: the address it serves, or

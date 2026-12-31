@@ -1,29 +1,33 @@
 package main
 
 import (
-	"strings"
+	"reflect"
 	"testing"
 	"time"
 
-	"github.com/wjzhangq/mdns/internal/registry"
+	"github.com/wjzhangq/mdns/internal/config"
 )
 
-func TestResolveAllRunsInParallelAndKeepsOrder(t *testing.T) {
-	entries := make([]registry.Entry, 10)
-	want := make([]string, len(entries))
-	for i := range entries {
-		entries[i].Hostname = string(rune('a' + i))
-		want[i] = entries[i].Hostname + ".local"
+func TestBuildBaseOptionsDoesNotRequireInterface(t *testing.T) {
+	f := cliFlags{
+		group:    config.DefaultGroup,
+		mdnsPort: config.DefaultMdnsPort,
+		syncPort: config.DefaultSyncPort,
+		timeout:  1500 * time.Millisecond,
+		peers:    multiFlag{"10.0.0.2", "10.0.0.3:6000"},
 	}
-	start := time.Now()
-	got := resolveAll(entries, func(fqdn string) string {
-		time.Sleep(100 * time.Millisecond)
-		return fqdn
-	})
-	if strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Fatalf("got %v", got)
+	opt, err := buildBaseOptions(f)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Fatalf("took %v", d)
+	if opt.Iface != nil {
+		t.Fatalf("interface selected before doctor checks: %v", opt.Iface)
+	}
+	if want := []string{"10.0.0.2", "10.0.0.3:6000"}; !reflect.DeepEqual(opt.Peers, want) {
+		t.Fatalf("peers = %v", opt.Peers)
+	}
+	f.group = "not-multicast"
+	if _, err := buildBaseOptions(f); err == nil {
+		t.Fatal("invalid group should fail")
 	}
 }

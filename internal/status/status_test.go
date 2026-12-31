@@ -9,7 +9,7 @@ func TestListenAndQuery(t *testing.T) {
 	const port = 15460
 	started := time.Now().Truncate(time.Second)
 	s, err := Listen(port, func() Info {
-		return Info{Mode: "consume", PID: 42, StartedAt: started, Hosts: 3}
+		return Info{Mode: "consume", PID: 42, StartedAt: started, Hosts: 3, SystemMDNS: "degraded"}
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -19,7 +19,7 @@ func TestListenAndQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode != "consume" || info.PID != 42 || info.Hosts != 3 || !info.StartedAt.Equal(started) {
+	if info.Mode != "consume" || info.PID != 42 || info.Hosts != 3 || info.SystemMDNS != "degraded" || !info.StartedAt.Equal(started) {
 		t.Fatalf("info = %+v", info)
 	}
 	s.Close()

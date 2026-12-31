@@ -20,11 +20,13 @@ lives. See `README.md` for the overview and design rationale.
     (~1200-byte packets, one question per name) sent from source port 5353, so
     answers come back multicast and the OS responder caches them; each host is
     also looked up through the OS resolver, which keeps only IPv4. Only
-    new/changed results are logged.
+    new/changed results are logged. When the OS lookup fails but a direct mDNS
+    probe succeeds, the refresher reports `system_mdns: degraded` in status
+    and logs one warning until the OS resolver works again.
   - `--proxy-publish` (requires `--peer`): see "Cross-subnet".
 - Both modes serve a read-only status line on TCP `127.0.0.1:<sync-port>`
   (`internal/status`): `{mode, hostname, pid, started_at, hosts, conflicts,
-  peers, proxied, system_dns}`. `mdnsd service status` and `mdns-cli doctor` read it.
+  peers, proxied, system_dns, system_mdns}`. `mdnsd service status` and `mdns-cli doctor` read it.
 - `mdnsd service install|uninstall|status|restart|logs` manages the OS
   service (systemd / launchd LaunchAgent / scheduled task). Logs: journald,
   `~/Library/Logs/mdnsd.log`, `%ProgramData%\mdnsd\mdnsd.log`; `--log-file`
@@ -43,6 +45,14 @@ lives. See `README.md` for the overview and design rationale.
 - `mdns-cli list|query|monitor|doctor` — stateless foreground client. Works
   without a local daemon and is never installed as a system service (only
   `mdnsd` is).
+  - `doctor` runs `internal/doctor`: interface selection, multicast self-check,
+    static system mDNS config (Linux nsswitch/resolved.conf/resolvectl, Windows
+    network profile and EnableMulticast, macOS Bonjour and /etc/resolver/local),
+    sync (5354) vs mDNS browse (5353) discovery and per-peer results, registry
+    conflicts, per-host system vs direct resolution and IP agreement, local
+    daemon status (including system_dns errors and system_mdns), and .local
+    entries in the hosts file. It exits 1 when any check fails and supports
+    `--json`; fix lines are printed only, never executed.
   - `query` first sends a standard mDNS A query (IPv4) for each matched `<host>.local`
     (source port 5353, so answers are multicast and the system responder can
     refresh its cache), then performs a system lookup before printing;

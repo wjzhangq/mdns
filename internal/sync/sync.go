@@ -305,13 +305,34 @@ func RequestSnapshot(iface *net.Interface, group string, port int, timeout time.
 	return RequestSnapshotWithPeers(iface, group, port, nil, timeout)
 }
 
+// PeerStatus reports whether one --peer answered a snapshot request.
+type PeerStatus struct {
+	Peer     string
+	Answered bool
+	Err      string
+}
+
+// SnapshotDiagnostics explains how a snapshot request was served.
+type SnapshotDiagnostics struct {
+	LinkErr error
+	Peers   []PeerStatus
+}
+
 // RequestSnapshotWithPeers is RequestSnapshot plus a unicast request to each
 // peer ("host" or "host:port", default port = port), for nodes on other
 // subnets. With a nil iface only the peers are asked.
 func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peers []string, timeout time.Duration) ([]registry.Entry, error) {
+	entries, _, err := RequestSnapshotWithPeersReport(iface, group, port, peers, timeout)
+	return entries, err
+}
+
+// RequestSnapshotWithPeersReport is RequestSnapshotWithPeers with per-peer
+// diagnostics for the doctor command.
+func RequestSnapshotWithPeersReport(iface *net.Interface, group string, port int, peers []string, timeout time.Duration) ([]registry.Entry, SnapshotDiagnostics, error) {
+	var diag SnapshotDiagnostics
 	replyConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
-		return nil, err
+		return nil, diag, err
 	}
 	defer replyConn.Close()
 
@@ -325,17 +346,23 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		}
 		if linkErr != nil {
 			if len(peers) == 0 {
-				return nil, linkErr
+				diag.LinkErr = linkErr
+				return nil, diag, linkErr
 			}
 			link = nil
 		}
 	}
+	diag.LinkErr = linkErr
 	pending := map[string]bool{}
 	peerIPs := map[string]bool{}
+	peerByIP := map[string][]int{}
 	var peerErrs []string
 	for _, p := range peers {
+		idx := len(diag.Peers)
+		diag.Peers = append(diag.Peers, PeerStatus{Peer: p})
 		addr, err := PeerAddr(p, port)
 		if err != nil {
+			diag.Peers[idx].Err = err.Error()
 			peerErrs = append(peerErrs, fmt.Sprintf("%s: %v", p, err))
 			continue
 		}
@@ -344,14 +371,17 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 			_, err = replyConn.WriteToUDP(pkt, addr)
 		}
 		if err != nil {
+			diag.Peers[idx].Err = err.Error()
 			peerErrs = append(peerErrs, fmt.Sprintf("%s: %v", p, err))
 			continue
 		}
-		pending[addr.IP.String()] = true
-		peerIPs[addr.IP.String()] = true
+		ip := addr.IP.String()
+		pending[ip] = true
+		peerIPs[ip] = true
+		peerByIP[ip] = append(peerByIP[ip], idx)
 	}
 	if len(pending) == 0 && link == nil {
-		return nil, fmt.Errorf("snapshot request failed: link: %v; peers: %v", linkErr, peerErrs)
+		return nil, diag, fmt.Errorf("snapshot request failed: link: %v; peers: %v", linkErr, peerErrs)
 	}
 
 	merged := map[string]registry.Entry{}
@@ -376,7 +406,7 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		n, src, err := replyConn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-				return nil, err
+				return nil, diag, err
 			}
 			// Reserve a second round for insufficient replies or missing versions.
 			now := time.Now()
@@ -423,7 +453,11 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		}
 		if complete {
 			if fromPeer {
-				delete(pending, src.IP.String())
+				ip := src.IP.String()
+				delete(pending, ip)
+				for _, i := range peerByIP[ip] {
+					diag.Peers[i].Answered = true
+				}
 			}
 			if len(pending) == 0 {
 				t := now.Add(grace)
@@ -444,7 +478,7 @@ func RequestSnapshotWithPeers(iface *net.Interface, group string, port int, peer
 		out = append(out, withClaims(e, claims[e.Hostname]))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
-	return out, nil
+	return out, diag, nil
 }
 
 func earlier(a, b time.Time) time.Time {

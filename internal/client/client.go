@@ -23,11 +23,32 @@ type Options struct {
 	Peers    []string // extra sync nodes on other subnets ("host[:port]")
 }
 
+// FetchResult is the detailed outcome of one discovery attempt. Both
+// channels are always reported, so diagnostics can tell a blocked sync port
+// from a blocked mDNS port.
+type FetchResult struct {
+	Entries       []registry.Entry
+	Err           error
+	Source        string // "sync" | "mdns" | ""
+	SyncEntries   []registry.Entry
+	SyncErr       error
+	SyncDiag      sync.SnapshotDiagnostics
+	BrowseEntries []registry.Entry
+	BrowseErr     error
+}
+
 // Fetch returns the aggregated registry, preferring the sync snapshot channel
 // and falling back to mDNS DNS-SD browsing when no peer answers. The fallback
 // browse runs alongside the sync request, so its answers are ready as soon as
 // the sync request is known to be empty.
 func Fetch(opt Options) ([]registry.Entry, error) {
+	res := FetchReport(opt)
+	return res.Entries, res.Err
+}
+
+// FetchReport is Fetch with per-channel diagnostics. It waits for both
+// channels so the caller can compare them.
+func FetchReport(opt Options) FetchResult {
 	if opt.Timeout <= 0 {
 		opt.Timeout = 1500 * time.Millisecond
 	}
@@ -40,24 +61,35 @@ func Fetch(opt Options) ([]registry.Entry, error) {
 		entries, err := BrowseEntries(opt)
 		browsed <- browseResult{entries, err}
 	}()
-	entries, err := sync.RequestSnapshotWithPeers(opt.Iface, opt.Group, opt.SyncPort, opt.Peers, opt.Timeout)
-	if err == nil && len(entries) > 0 {
-		return entries, nil
+	syncEntries, diag, syncErr := sync.RequestSnapshotWithPeersReport(opt.Iface, opt.Group, opt.SyncPort, opt.Peers, opt.Timeout)
+	res := FetchResult{SyncEntries: syncEntries, SyncErr: syncErr, SyncDiag: diag}
+	br := <-browsed
+	res.BrowseEntries, res.BrowseErr = br.entries, br.err
+	if syncErr == nil && len(syncEntries) > 0 {
+		res.Entries, res.Source = syncEntries, "sync"
+		return res
 	}
-	res := <-browsed
-	if res.err != nil {
-		if err != nil {
-			return nil, fmt.Errorf("sync snapshot: %v; mdns browse: %v", err, res.err)
+	if br.err != nil {
+		if syncErr != nil {
+			res.Err = fmt.Errorf("sync snapshot: %v; mdns browse: %v", syncErr, br.err)
+		} else {
+			res.Err = br.err
 		}
-		return nil, res.err
+		return res
 	}
-	if len(res.entries) > 0 {
-		return res.entries, nil
+	if len(br.entries) > 0 {
+		res.Entries, res.Source = br.entries, "mdns"
+		return res
 	}
-	if err != nil {
-		return nil, err
+	if syncErr != nil {
+		res.Err = syncErr
+		return res
 	}
-	return entries, nil
+	res.Entries = syncEntries
+	if len(syncEntries) > 0 {
+		res.Source = "sync"
+	}
+	return res
 }
 
 // BrowseEntries builds registry entries purely from mDNS DNS-SD records.

@@ -36,7 +36,10 @@ type Config struct {
 	// mDNS port so responders answer via multicast.
 	Send func(fqdns []string) error
 	// Lookup asks the OS resolver for fqdn; nil uses net.DefaultResolver.
-	Lookup     func(ctx context.Context, fqdn string) ([]net.IP, error)
+	Lookup func(ctx context.Context, fqdn string) ([]net.IP, error)
+	// Probe asks mDNS directly for fqdn. It is called only when Lookup fails,
+	// to tell a disabled OS mDNS responder apart from an unreachable host.
+	Probe      func(fqdn string) ([]net.IP, error)
 	Renew      time.Duration
 	MaxPerTick int
 	Logf       func(format string, a ...any)
@@ -57,6 +60,7 @@ type Refresher struct {
 	lookups  chan struct{}
 	wake     chan struct{}
 	wg       sync.WaitGroup
+	health   string // "" (unknown) | "ok" | "degraded"
 }
 
 func New(cfg Config) *Refresher {
@@ -86,6 +90,41 @@ func New(cfg Config) *Refresher {
 		cfg.Logf = func(string, ...any) {}
 	}
 	return &Refresher{cfg: cfg, known: map[string]hostState{}, inflight: map[string]bool{}, pending: map[string]bool{}, lookups: make(chan struct{}, maxLookups), wake: make(chan struct{}, 1)}
+}
+
+// SystemMDNS reports what the last OS resolver lookups showed: "ok", "degraded"
+// (mDNS answers but the OS resolver does not) or "" when still unknown.
+func (r *Refresher) SystemMDNS() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.health
+}
+
+// observeSystemResolve updates the system mDNS health from one lookup result.
+func (r *Refresher) observeSystemResolve(fqdn string, ips []net.IP, err error) {
+	if err == nil && len(ips) > 0 {
+		r.setHealth("ok", fqdn)
+		return
+	}
+	if r.cfg.Probe == nil {
+		return
+	}
+	pips, perr := r.cfg.Probe(fqdn)
+	if perr == nil && len(pips) > 0 {
+		r.setHealth("degraded", fqdn)
+	}
+}
+
+func (r *Refresher) setHealth(state, fqdn string) {
+	r.mu.Lock()
+	prev := r.health
+	if prev != state {
+		r.health = state
+	}
+	r.mu.Unlock()
+	if state == "degraded" && prev != "degraded" {
+		r.cfg.Logf("warning: system mDNS appears disabled: %s answers via mDNS but not via the OS resolver; run \"mdns-cli doctor\" for enable steps", fqdn)
+	}
 }
 
 // Notify schedules an immediate refresh pass, so new or changed hosts do not
@@ -227,6 +266,7 @@ func (r *Refresher) startLookups() {
 			ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
 			defer cancel()
 			ips, err := r.cfg.Lookup(ctx, fqdn)
+			r.observeSystemResolve(fqdn, ips, err)
 			if !log {
 				return
 			}

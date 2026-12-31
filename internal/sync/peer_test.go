@@ -63,3 +63,33 @@ func TestPeersBridgeSeparateLinks(t *testing.T) {
 	nodeA.Close()
 	waitFor(t, "bye was not pushed to the peer", func() bool { return len(regB.Find("near-a")) == 0 })
 }
+
+func TestSnapshotReportNamesAnsweredPeers(t *testing.T) {
+	const port = 15465
+	node := startNode(t, "origin-report", port, true, time.Second)
+	node.SetLocal(registry.Entry{Hostname: "near", IPs: []net.IP{net.ParseIP("192.0.2.1")}}, time.Now())
+	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	peer := "127.0.0.1:15465"
+	entries, diag, err := RequestSnapshotWithPeersReport(nil, "224.0.0.251", port, []string{peer}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("entries = %+v", entries)
+	}
+	if len(diag.Peers) != 1 || diag.Peers[0].Peer != peer || !diag.Peers[0].Answered {
+		t.Fatalf("answered peer = %+v", diag.Peers)
+	}
+	silentPeer := silent.LocalAddr().String()
+	_, diag, err = RequestSnapshotWithPeersReport(nil, "224.0.0.251", port, []string{silentPeer}, 300*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diag.Peers) != 1 || diag.Peers[0].Peer != silentPeer || diag.Peers[0].Answered || diag.Peers[0].Err != "" {
+		t.Fatalf("silent peer = %+v", diag.Peers)
+	}
+}

@@ -18,10 +18,9 @@ import (
 
 	"github.com/wjzhangq/mdns/internal/client"
 	"github.com/wjzhangq/mdns/internal/config"
-
+	"github.com/wjzhangq/mdns/internal/doctor"
 	"github.com/wjzhangq/mdns/internal/platform"
 	"github.com/wjzhangq/mdns/internal/registry"
-	"github.com/wjzhangq/mdns/internal/status"
 	"github.com/wjzhangq/mdns/internal/version"
 )
 
@@ -89,6 +88,15 @@ func main() {
 	fs.Var(&f.peers, "peer", "also ask this sync node on another subnet, host[:port] (repeatable or comma separated)")
 	_ = fs.Parse(reorderArgs(os.Args[2:]))
 
+	if cmd == "doctor" {
+		opt, err := buildBaseOptions(f)
+		if err != nil {
+			fail(err)
+		}
+		cmdDoctor(opt, f)
+		return
+	}
+
 	opt, err := buildOptions(f)
 	if err != nil {
 		fail(err)
@@ -104,8 +112,6 @@ func main() {
 		cmdQuery(opt, f, fs.Arg(0))
 	case "monitor":
 		cmdMonitor(opt, f)
-	case "doctor":
-		cmdDoctor(opt, f)
 	}
 }
 
@@ -134,7 +140,7 @@ func reorderArgs(args []string) []string {
 	return append(flagsPart, pos...)
 }
 
-func buildOptions(f cliFlags) (client.Options, error) {
+func buildBaseOptions(f cliFlags) (client.Options, error) {
 	if gip := net.ParseIP(f.group); gip == nil || !gip.IsMulticast() {
 		return client.Options{}, fmt.Errorf("invalid multicast group %q", f.group)
 	}
@@ -143,20 +149,6 @@ func buildOptions(f cliFlags) (client.Options, error) {
 	}
 	if f.syncPort <= 0 || f.syncPort > 65535 {
 		return client.Options{}, fmt.Errorf("invalid sync port %d", f.syncPort)
-	}
-	var ifi *net.Interface
-	if f.iface != "" {
-		ni, err := net.InterfaceByName(f.iface)
-		if err != nil {
-			return client.Options{}, err
-		}
-		ifi = ni
-	} else {
-		ni, err := platform.FirstIface()
-		if err != nil {
-			return client.Options{}, err
-		}
-		ifi = ni
 	}
 	var peers []string
 	for _, p := range f.peers {
@@ -167,13 +159,33 @@ func buildOptions(f cliFlags) (client.Options, error) {
 		}
 	}
 	return client.Options{
-		Iface:    ifi,
 		Group:    f.group,
 		MdnsPort: f.mdnsPort,
 		SyncPort: f.syncPort,
 		Timeout:  f.timeout,
 		Peers:    peers,
 	}, nil
+}
+
+func buildOptions(f cliFlags) (client.Options, error) {
+	opt, err := buildBaseOptions(f)
+	if err != nil {
+		return client.Options{}, err
+	}
+	if f.iface != "" {
+		ni, err := net.InterfaceByName(f.iface)
+		if err != nil {
+			return client.Options{}, err
+		}
+		opt.Iface = ni
+	} else {
+		ni, err := platform.FirstIface()
+		if err != nil {
+			return client.Options{}, err
+		}
+		opt.Iface = ni
+	}
+	return opt, nil
 }
 
 func cmdList(opt client.Options, f cliFlags) {
@@ -514,133 +526,18 @@ func directResult(r *client.RefreshResult) string {
 }
 
 func cmdDoctor(opt client.Options, f cliFlags) {
-	fmt.Println("Interfaces:")
 	var only []string
 	if f.iface != "" {
 		only = []string{f.iface}
 	}
-	ifaces, reports, err := platform.Select(only)
-	if err != nil {
-		fmt.Printf("  error: %v\n", err)
-	}
-	for _, r := range reports {
-		fmt.Printf("  %-16s %-8s %s\n", r.Name, r.State, r.Reason)
-	}
-
-	fmt.Println("Multicast self-check:")
-	selfOK := false
-	for _, ifc := range ifaces {
-		if err := platform.MulticastSelfCheck(&ifc.Net, opt.Group); err != nil {
-			fmt.Printf("  %-16s FAIL: %v\n", ifc.Net.Name, err)
-		} else {
-			selfOK = true
-			fmt.Printf("  %-16s ok\n", ifc.Net.Name)
-		}
-	}
-
-	fmt.Println("OS resolver hints:")
-	for _, h := range platform.SystemResolverHints() {
-		fmt.Printf("  %s\n", h)
-	}
-
-	fmt.Print("Local daemon:    ")
-	info, err := status.Query(opt.SyncPort, 500*time.Millisecond)
-	if err != nil {
-		fmt.Println("none (run `mdnsd consume` so this host's system resolver keeps <host>.local cached)")
+	rep := doctor.Run(doctor.Config{Opt: opt, Only: only})
+	if f.jsonOut {
+		printJSON(rep)
 	} else {
-		fmt.Println(describeDaemon(info))
+		rep.WriteText(os.Stdout)
 	}
-	if info.SystemDNS != nil {
-		fmt.Println("System DNS:      resolver settings unchanged; verify host and container lookups separately")
-	}
-
-	entries, err := client.Fetch(opt)
-	if err != nil {
-		fmt.Printf("Registry snapshot: error: %v\n", err)
-		return
-	}
-	fmt.Printf("Registry snapshot: %d node(s)\n", len(entries))
-	if len(entries) == 0 && selfOK {
-		for _, l := range noNodesHint(len(opt.Peers) > 0) {
-			fmt.Println(l)
-		}
-	}
-	for _, l := range resolveAll(entries, func(fqdn string) string {
-		sysIPs, sysErr := client.SystemResolve(fqdn)
-		cliIPs, cliErr := client.ClientResolve(opt, fqdn)
-		return fmt.Sprintf("  %-24s system=%-28s client=%s", fqdn, ipResult(sysIPs, sysErr), ipResult(cliIPs, cliErr))
-	}) {
-		fmt.Println(l)
-	}
-	var conflicted []string
-	for _, e := range entries {
-		fqdn := e.Hostname + ".local"
-		if e.Conflict != nil {
-			conflicted = append(conflicted, fmt.Sprintf("%s (%s, %d claimant(s))", fqdn, e.Conflict.Reason, len(e.Conflict.Claims)))
-		}
-	}
-	if len(conflicted) > 0 {
-		fmt.Println("Hostname conflicts (marked only; check with mdns-cli query <host>):")
-		for _, c := range conflicted {
-			fmt.Printf("  %s\n", c)
-		}
-	}
-}
-
-// resolveAll runs check for every host at once, within limits, and returns the
-// results in the order of entries.
-func resolveAll(entries []registry.Entry, check func(fqdn string) string) []string {
-	const parallel = 16
-	out := make([]string, len(entries))
-	slots := make(chan struct{}, parallel)
-	var wg sync.WaitGroup
-	for i, e := range entries {
-		wg.Add(1)
-		slots <- struct{}{}
-		go func() {
-			defer wg.Done()
-			out[i] = check(e.Hostname + ".local")
-			<-slots
-		}()
-	}
-	wg.Wait()
-	return out
-}
-
-func describeDaemon(info status.Info) string {
-	s := info.Mode
-	if info.Hostname != "" {
-		s += " " + info.Hostname + ".local"
-	}
-	s = fmt.Sprintf("%s (pid %d, up %s, %d host(s) cached)", s, info.PID, formatUptime(info.StartedAt, time.Now()), info.Hosts)
-	if len(info.Peers) > 0 {
-		s += ", peers " + strings.Join(info.Peers, ",")
-	}
-	if len(info.Proxied) > 0 {
-		s += fmt.Sprintf(", proxying %d host(s)", len(info.Proxied))
-	}
-	if info.SystemDNS != nil {
-		s += ", " + info.SystemDNS.String()
-	}
-	return s
-}
-
-// noNodesHint explains the usual cause when multicast works locally but no
-// node answers: the network does not forward multicast between hosts.
-func noNodesHint(withPeers bool) []string {
-	if withPeers {
-		return []string{
-			"Hint: multicast works on this host but neither the link nor the --peer nodes answered.",
-			"  Check that each peer runs `mdnsd serve`, is reachable over UDP on the sync port, and that no NAT sits in between.",
-		}
-	}
-	return []string{
-		"Hint: multicast works on this host but no node answered. Common causes:",
-		"  - Wi-Fi AP/client isolation (guest networks) blocks traffic between clients",
-		"  - IGMP snooping without an IGMP querier drops multicast after a few minutes",
-		"  - the nodes are on another subnet/VLAN/VPN, which multicast does not cross",
-		"  For other subnets, point at a serve node directly: mdns-cli list --peer <host>[:port],",
-		"  or run `mdnsd consume --peer <host> [--proxy-publish]` on this link.",
+	if code := rep.ExitCode(); code != 0 {
+		os.Exit(code)
 	}
 }
 
@@ -715,7 +612,7 @@ commands:
   list               hosts and services on this network
   query <host>       details of one host; also matches domain, name and OS hostname
   monitor            live list that updates on changes
-  doctor             check interfaces, multicast, the local daemon and name resolution
+  doctor             diagnose interfaces, multicast, system mDNS, discovery, resolution, daemon and hosts
 
 Run "mdns-cli <command> --help" for flags, "mdns-cli --version" for the version.
 `

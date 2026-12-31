@@ -2,8 +2,10 @@ package refresh
 
 import (
 	"context"
+	"errors"
 	"net"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -177,5 +179,108 @@ func TestTickLimitsBatchAndForgetsRemovedHosts(t *testing.T) {
 	r.Due(reg.List(), now)
 	if _, ok := r.known["a"]; ok {
 		t.Fatal("removed host should be forgotten")
+	}
+}
+
+func TestSystemMDNSDegradedWhenDirectMDNSWorks(t *testing.T) {
+	reg := registry.New(time.Hour)
+	now := time.Now()
+	reg.Apply(registry.Entry{Origin: "a", Hostname: "dev-a", Seq: 1}, now)
+	var mu sync.Mutex
+	var logs []string
+	probes := 0
+	r := New(Config{
+		Registry: reg,
+		Send:     (&recorder{}).send,
+		Lookup:   func(context.Context, string) ([]net.IP, error) { return nil, errors.New("no such host") },
+		Probe: func(string) ([]net.IP, error) {
+			mu.Lock()
+			probes++
+			mu.Unlock()
+			return []net.IP{net.ParseIP("10.0.0.1")}, nil
+		},
+		Logf: func(format string, a ...any) {
+			mu.Lock()
+			logs = append(logs, format)
+			mu.Unlock()
+		},
+	})
+	r.Tick(now)
+	r.Wait()
+	if got := r.SystemMDNS(); got != "degraded" {
+		t.Fatalf("SystemMDNS = %q, want degraded", got)
+	}
+	// The host is renewed later; the warning must not repeat every renew.
+	r.Tick(now.Add(2 * time.Minute))
+	r.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if probes != 2 {
+		t.Fatalf("probes = %d, want 2", probes)
+	}
+	warnings := 0
+	for _, l := range logs {
+		if strings.HasPrefix(l, "warning: system mDNS appears disabled") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("warnings = %d, want 1: %v", warnings, logs)
+	}
+}
+
+func TestSystemMDNSStateTransitions(t *testing.T) {
+	reg := registry.New(time.Hour)
+	now := time.Now()
+	reg.Apply(registry.Entry{Origin: "a", Hostname: "dev-a", Seq: 1}, now)
+	var mu sync.Mutex
+	lookupErr := errors.New("no such host")
+	var probeFail bool
+	r := New(Config{
+		Registry: reg,
+		Send:     (&recorder{}).send,
+		Lookup: func(context.Context, string) ([]net.IP, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			return []net.IP{net.ParseIP("10.0.0.1")}, nil
+		},
+		Probe: func(string) ([]net.IP, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if probeFail {
+				return nil, errors.New("no answer")
+			}
+			return []net.IP{net.ParseIP("10.0.0.1")}, nil
+		},
+	})
+	// Direct probe fails too: must not report degraded.
+	probeFail = true
+	r.Tick(now)
+	r.Wait()
+	if got := r.SystemMDNS(); got != "" {
+		t.Fatalf("SystemMDNS = %q, want unknown when both fail", got)
+	}
+	// Direct probe succeeds, system still fails.
+	mu.Lock()
+	probeFail = false
+	mu.Unlock()
+	r.RenewAll()
+	r.Tick(now.Add(time.Second))
+	r.Wait()
+	if got := r.SystemMDNS(); got != "degraded" {
+		t.Fatalf("SystemMDNS = %q, want degraded", got)
+	}
+	// System resolver starts working.
+	mu.Lock()
+	lookupErr = nil
+	mu.Unlock()
+	r.RenewAll()
+	r.Tick(now.Add(2 * time.Second))
+	r.Wait()
+	if got := r.SystemMDNS(); got != "ok" {
+		t.Fatalf("SystemMDNS = %q, want ok", got)
 	}
 }

@@ -34,7 +34,7 @@
 | Linux ARM64 | `linux/arm64` | systemd |
 | macOS ARM64 | `darwin/arm64` | launchd（LaunchAgent） |
 
-`.local` 解析依赖系统内置 mDNS：macOS Bonjour 开箱即用；Windows 10 1803+ 需网络为「专用网络」；Linux 需 `systemd-resolved`（`MulticastDNS=yes`）或 `nss-mdns`。`mdns-cli doctor` 会打印对应提示。
+`.local` 解析依赖系统内置 mDNS：macOS Bonjour 开箱即用；Windows 10 1803+ 需网络为「专用网络」；Linux 需 `systemd-resolved`（`MulticastDNS=yes`）或 `nss-mdns`。未开启时 `mdns-cli doctor` 会判定为降级并打印各平台开启命令（见文末「系统 mDNS 未开启时」）。
 
 ## 按场景使用
 
@@ -125,7 +125,7 @@ mdns-cli query dev-01                # 也支持 dev-01.corp / 显示名称 / �
 mdns-cli query dev-01 --verify-ports # 从本机实际拨号复核
 mdns-cli query dev-01 --no-refresh   # 跳过标准 mDNS 刷新，仅查询
 mdns-cli monitor                     # 持续监控变化，表格随变更刷新
-mdns-cli doctor                      # --iface 可指定检查的网卡
+mdns-cli doctor                      # 完整诊断；--json 结构化输出，--iface 指定网卡
 ```
 
 说明：
@@ -430,7 +430,7 @@ mDNS 记录（端口 5353，组播组 224.0.0.251）：
 | `mdns-cli list [flags]` | 列出局域网内已注册的主机、端口、服务类型与端口状态 |
 | `mdns-cli query <target> [flags]` | 查看单个主机详情；target 可匹配主机名、域名（`--domain`）、显示名称或原始 OS 主机名 |
 | `mdns-cli monitor [flags]` | 前台持续监控注册表变化，有变更时刷新表格 |
-| `mdns-cli doctor [flags]` | 检查网卡筛选、组播自检、系统解析器提示、本机 daemon 状态与注册表主机解析结果 |
+| `mdns-cli doctor [flags]` | 完整诊断：网卡、组播、系统 mDNS 配置、发现通道与 peer、注册表冲突、主机解析对比、本机 daemon、hosts 覆盖；有 FAIL 时退出码 1 |
 | `mdns-cli --version` / `mdns-cli --help` | 版本 / 用法 |
 
 ### 通用参数
@@ -445,7 +445,7 @@ mDNS 记录（端口 5353，组播组 224.0.0.251）：
 | `--sync-port <port>` | 全部 | 同步通道端口，默认 5354（也是查询本机 daemon 状态用的端口） |
 | `--timeout <duration>` | 全部 | 收集应答的超时时间，默认 1500ms |
 | `--peer <host[:port]>` | 全部 | 额外向其他网段的同步节点要快照，可重复或逗号分隔，缺省端口为 `--sync-port` |
-| `--json` | `list`、`query` | 输出 JSON（`monitor` 不支持，会报错） |
+| `--json` | `list`、`query`、`doctor` | 输出 JSON（`doctor` 输出 `{checks, summary}`；`monitor` 不支持，会报错） |
 | `--verify-ports` | `query` | 从本机实际拨号复核每个发布端口的开关状态 |
 | `--system` | `query` | 只显示操作系统解析器结果（仍会做 mDNS 刷新，但不再显示客户端直连解析结果） |
 | `--no-refresh` | `query` | 跳过输出前的标准 mDNS 刷新，仅查询 |
@@ -537,6 +537,71 @@ docs/design.md   协议与记录格式
 - macOS 15 起，程序需要「本地网络」权限才能收发组播，否则发送时报 `no route to host`。从「终端」或 SSH 运行以及以 root 运行不受限制，但 `service install` 安装的 LaunchAgent 受限制：请在「系统设置 > 隐私与安全性 > 本地网络」中允许 `mdnsd`；列表里没有它时，可改为在「终端」中前台运行。日志中的组播自检告警会提示这个问题。
 - 组播需二层可达；Wi-Fi 客户端隔离或交换机 IGMP snooping 会阻断发现，可用 `mdns-cli doctor` 排查；跨网段用 `--peer`。
 - 主机名冲突只标记不阻断：同名时仍按 `seq` 决胜，请根据 `query` 列出的声明者自行改名。
+
+## 5354 同步通道与系统 mDNS 同步
+
+### 为什么同时监听 5353 和 5354
+
+- **5353（`--mdns-port`）**：标准 mDNS/DNS-SD 端口，`internal/mdns` 在这里发布 A/PTR/SRV/TXT/NSEC 记录，供系统解析器使用。
+- **5354（`--sync-port`）**：项目自己的节点同步通道，组播组仍是 `224.0.0.251`，但载荷是 JSON（`announce` / `snapshot_request` / `snapshot` / `snapshot_summary` / `bye`），承载 DNS 记录放不下的注册表字段（原始主机名、域名、显示名、服务类型、端口状态等）。
+- **分开的原因**：同步报文不是 DNS 线格式，发到 5353 会被 Bonjour / systemd-resolved / Windows DNS Client 等标准 responder 当作畸形 DNS 丢弃，反过来也会干扰本项目的应答器；而这些系统 responder 长期占用 5353。分端口后互不影响，同时仍共用组播组，天然限制在链路本地（路由器不转发）。跨网段时用 `--peer` 单播到对端的同步端口。
+- 两个端口都可通过参数覆盖；`--sync-port` 同时是本机状态端点 `127.0.0.1:<sync-port>` 的端口。
+
+### 如何同步到本机系统 mDNS
+
+项目不写 hosts、不替换系统 DNS、不注入记录，而是让系统自带的 mDNS responder 在标准 5353 组播上“看到”记录并自行缓存：
+
+- **`mdnsd serve`**：发布标准 A/PTR/SRV/TXT 记录，TTL 120s，每 60s 重发一次避免系统缓存过期；启动时探测主机名冲突（冲突则改用 `-2`、`-3`…）；对 AAAA 等不存在的类型回 NSEC，避免解析器等待；退出时发 goodbye（TTL=0）。系统解析器查询 `<host>.local` 或收到组播公告后即会缓存。
+- **`mdnsd consume`**（`internal/refresh`）：注册表出现新主机或 IP 变化时立即触发刷新。它从源端口 5353 向 `224.0.0.251:5353` 组播批量 A 查询（约 1200 字节一包），被查节点按规范用组播回答，本机系统 responder 顺带听到问题和回答并缓存；随后再通过系统解析器查询一次，照顾只缓存自己查询结果的解析器（如 systemd-resolved）。之后每 60s 续期一次（记录 TTL 的一半），每秒最多刷新 32 台主机。
+- **`mdnsd consume --peer ... --proxy-publish`**：把跨网段学到的主机用标准 mDNS 记录代理发布到本网段 5353（TXT 带 `via=`），本网段所有机器即可通过系统 mDNS 解析；对端消失时发 goodbye。
+- **`mdnsd serve|consume --system-dns`**（仅 Linux）：在 `127.0.0.1:53` 和 docker0 地址的 53 端口提供共享 DNS，`.local` 从注册表按主机名回答，其他域名转发上游，供容器使用。
+- **`mdns-cli query`**：打印结果前也会做一次同样的标准 mDNS 刷新和系统解析（`--no-refresh` 可跳过，`--system` 只看系统解析器结果）。
+- **限制**：只同步 IPv4 `.local` 名字；依赖系统启用 mDNS（macOS Bonjour 开箱即用，Linux 需 systemd-resolved `MulticastDNS=yes` 或 nss-mdns，Windows 需专用网络）；刷新是 best-effort，不会刷系统全局 DNS 缓存。
+
+## 系统 mDNS 未开启时
+
+Linux（systemd-resolved 默认 `MulticastDNS=no` 且未装 nss-mdns）和 Windows（公用网络 / `EnableMulticast=0`）可能没有启用系统自带 mDNS。此时项目的降级行为如下：
+
+| 能力 | 系统 mDNS 关闭时 |
+|---|---|
+| `mdnsd serve` 发布、`--proxy-publish` | 不受影响，仍发布标准 mDNS 记录，其他启用了 mDNS 的机器可解析 |
+| 同步通道（5354）与注册表 | 不受影响，`mdnsd consume`、`mdns-cli list/query/monitor` 仍可发现全网主机 |
+| `mdns-cli` 直连解析 | 不受影响，客户端进程内直接收发 mDNS |
+| 普通程序解析 `<host>.local`（浏览器、ssh、curl） | 失败，系统解析器不走 mDNS |
+| `mdnsd consume` 缓存预热 | 失效：组播查询仍会发出但系统不缓存；daemon 状态 `system_mdns` 变为 `degraded`，日志告警一次 |
+| Linux `--system-dns` | 仍可用，但只服务显式指向它的客户端（如容器 `--dns`） |
+| hosts 文件 | 项目不会修改；存在的 `.local` 覆盖项会被 `doctor` 提示 |
+
+### `mdns-cli doctor` 检测什么
+
+按顺序检查，输出 `[ OK ] / [WARN] / [FAIL] / [INFO]`，有问题时附 `fix:` 命令：
+
+1. 网卡选择（选中/跳过的原因）
+2. 组播自检（逐网卡，含 macOS 本地网络权限提示）
+3. 系统 mDNS 静态配置：Linux 读 `/etc/nsswitch.conf`、`resolved.conf` 与 `resolved.conf.d`、`resolvectl status`；Windows 查网络类别与 `EnableMulticast`；macOS 检查 Bonjour 与 `/etc/resolver/local`
+4. 发现通道：分别报告 sync 5354 与 mDNS browse 5353，逐个 `--peer` 是否应答；空注册表给出 AP 隔离 / IGMP snooping / 跨网段提示
+5. 注册表健康（主机名冲突、`seq-jump`）
+6. 主机解析实测：逐主机对比系统解析与直连 mDNS，区分「系统 mDNS 未启用」「两者都失败」「仅系统缓存命中」「与注册表 IP 不一致」
+7. 本机 daemon：未运行提示、冲突/代理/peer、`system_dns` 监听错误（附权限修复命令）、`system_mdns degraded`
+8. hosts 文件中的 `.local` 覆盖项
+
+有任一 `[FAIL]` 时退出码为 1，仅 `[WARN]` 时为 0；`--json` 输出 `{checks, summary}` 供脚本使用。
+
+### 开启系统原生 mDNS（需要管理员权限）
+
+`doctor` 会打印以下命令，但只打印不执行；程序不会自动修改系统配置。
+
+- **Linux（systemd-resolved）**
+  - 临时：`sudo resolvectl multicastdns <iface> yes`
+  - 持久化：创建 `/etc/systemd/resolved.conf.d/mdns.conf`，内容为 `[Resolve]` 与 `MulticastDNS=yes`，然后 `sudo systemctl restart systemd-resolved`
+  - 或安装 nss-mdns，并在 `/etc/nsswitch.conf` 的 `hosts:` 行加入 `mdns4_minimal`（仅 IPv4）
+  - 验证：`resolvectl status | grep -i multicastdns`、`getent hosts <host>.local`
+- **Windows**
+  - 专用网络：`Set-NetConnectionProfile -InterfaceAlias "<iface>" -NetworkCategory Private`
+  - 或允许公用网络 mDNS：`reg add "HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters" /v EnableMulticast /t REG_DWORD /d 1 /f`，然后 `Restart-Service Dnscache` 或重启系统
+  - 验证：`Resolve-DnsName <host>.local`
+- **macOS**：Bonjour 默认开启，无需开启命令；若直连组播正常但系统解析失败，检查「系统设置 > 隐私与安全性 > 本地网络」权限，并确认没有 `/etc/resolver/local` 覆盖。
+- **不依赖系统 mDNS 的兜底**：`mdns-cli list/query/monitor` 使用进程内直连 mDNS；Linux 上 `--system-dns` 可为显式指向它的客户端提供 `.local` 解析（如 `docker run --dns <docker0 ip>`）。项目不会写 hosts 文件，也不会自动修改系统 DNS。
 
 ## 许可证
 

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -41,15 +42,6 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 		})
 	}
 
-	dns := d.startSystemDNS()
-	st := d.startStatus(func() status.Info {
-		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: reg.Len(), Conflicts: reg.Conflicts(), Peers: cfg.Peers, SystemDNS: systemDNSStatus(dns)}
-		if proxyPub != nil {
-			info.Proxied = proxyPub.Hostnames()
-		}
-		return info
-	})
-
 	var current atomic.Pointer[[]platform.Iface]
 	current.Store(&ifaces)
 	refresher := refresh.New(refresh.Config{
@@ -63,7 +55,32 @@ func (d *runner) consume(ifaces []platform.Iface, stop <-chan struct{}) error {
 			}
 			return firstErr
 		},
+		Probe: func(fqdn string) ([]net.IP, error) {
+			var firstErr error
+			for _, ifc := range *current.Load() {
+				ips, err := mdns.QueryIPs(&ifc.Net, cfg.Group, cfg.MdnsPort, fqdn, 800*time.Millisecond)
+				if err == nil && len(ips) > 0 {
+					return ips, nil
+				}
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("no mDNS answer for %s", fqdn)
+			}
+			return nil, firstErr
+		},
 		Logf: logf,
+	})
+
+	dns := d.startSystemDNS()
+	st := d.startStatus(func() status.Info {
+		info := status.Info{Mode: "consume", PID: os.Getpid(), StartedAt: started, Hosts: reg.Len(), Conflicts: reg.Conflicts(), Peers: cfg.Peers, SystemDNS: systemDNSStatus(dns), SystemMDNS: refresher.SystemMDNS()}
+		if proxyPub != nil {
+			info.Proxied = proxyPub.Hostnames()
+		}
+		return info
 	})
 	reg.OnChange(func() {
 		refresher.Notify()
